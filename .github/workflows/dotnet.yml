@@ -47,15 +47,9 @@ jobs:
         dotnet tool install --global Microsoft.Coyote.CLI --version 1.8.0
         echo "$HOME/.dotnet/tools" >> $GITHUB_PATH
     - name: Coyote Rewrite
-      run: |
-        # Build output follows the artifacts layout (UseArtifactsOutput in
-        # Directory.Build.props). Rewrite in dependency order.
-        cd artifacts/bin/MemoizR.Tests/debug/
-        coyote rewrite MemoizR.StructuredAsyncLock.dll
-        coyote rewrite MemoizR.dll
-        coyote rewrite MemoizR.Reactive.dll
-        coyote rewrite MemoizR.StructuredConcurrency.dll
-        coyote rewrite MemoizR.Tests.dll
+      # One run over all assemblies, Nito.AsyncEx included. Rewritten one by one, their
+      # signatures no longer match. Left out, its AsyncLock hides deadlocks from Coyote.
+      run: coyote rewrite MemoizR.Tests/rewrite.coyote.json
     # Only the systematic concurrency test runs against the rewritten assemblies, where
     # Coyote can fully control scheduling.
     - name: Coyote systematic test

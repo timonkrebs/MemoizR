@@ -37,19 +37,15 @@ The version has to match the `Microsoft.Coyote.*` packages in `Directory.Package
 dotnet build
 ```
 
-### 3. Rewrite the assemblies (in dependency order)
-
-Build output follows the centralized artifacts layout (`UseArtifactsOutput`):
+### 3. Rewrite the assemblies
 
 ```bash
-cd artifacts/bin/MemoizR.Tests/debug/
-coyote rewrite MemoizR.StructuredAsyncLock.dll
-coyote rewrite MemoizR.dll
-coyote rewrite MemoizR.Reactive.dll
-coyote rewrite MemoizR.StructuredConcurrency.dll
-coyote rewrite MemoizR.Tests.dll
-cd -
+coyote rewrite MemoizR.Tests/rewrite.coyote.json
 ```
+
+The file lists every assembly that takes part, Nito.AsyncEx included. They have to be rewritten in
+one run: one by one, their signatures no longer match. If Nito.AsyncEx is left out, Coyote sees
+nothing of its `AsyncLock`: it neither interleaves tasks there nor reports a deadlock.
 
 ### 4. Run only the systematic tests against the rewritten assemblies
 

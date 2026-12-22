@@ -73,15 +73,9 @@ public class CoyoteTests
             return;
         }
 
-        // Potential-deadlock reporting stays disabled: Coyote 1.8 models
-        // System.Threading.Lock (CacheStateCell's gate), which is now fully scheduler
-        // controlled, but MemoHandlR's mutex is Nito.AsyncEx's AsyncLock, whose async
-        // coordination lives in an unrewritten third-party assembly. With that machinery
-        // uncontrolled, Coyote's periodic heuristic monitor still engages and fires
-        // spuriously under the heavy interleaving of this chain workload (rewriting the
-        // Nito assemblies as well was tried and breaks their semantics). The bug this test
-        // hunts -- a node cached-stale after the race -- is caught by the value assertion
-        // in the iteration, and real hangs still fail the suite via the CI job timeout.
+        // Every assembly is rewritten, Nito.AsyncEx included (rewrite.coyote.json), so Coyote reports a
+        // real deadlock as a bug by itself. Only its periodic monitor stays disabled: it goes by
+        // wall-clock time, so a stalled CI machine would look like a deadlock.
         var configuration = Configuration.Create()
             .WithTestingIterations(100)
             .WithDeadlockTimeout(100)
@@ -130,7 +124,7 @@ public class CoyoteTests
             return;
         }
 
-        // Same uncontrolled Nito.AsyncEx caveat as TestChainLostUpdateWithCoyote.
+        // The periodic monitor is disabled as in TestChainLostUpdateWithCoyote.
         var configuration = Configuration.Create()
             .WithTestingIterations(100)
             .WithDeadlockTimeout(100)
@@ -190,8 +184,8 @@ public class CoyoteTests
             return;
         }
 
-        // Same uncontrolled Nito.AsyncEx caveat as TestChainLostUpdateWithCoyote. Both races need a
-        // few preemptions at exact places. Delay bounding hits the rarer one about once in 300
+        // The periodic monitor is disabled as in TestChainLostUpdateWithCoyote. Both races need a few
+        // preemptions at exact places. Delay bounding hits the rarer one about once in 300
         // schedules, the random walk and prioritized scheduling only about once in 2,000.
         var configuration = Configuration.Create()
             .WithTestingIterations(2000)

@@ -1,0 +1,15 @@
+{
+  "AssembliesPath": "../artifacts/bin/MemoizR.Tests/debug",
+  "OutputPath": "../artifacts/bin/MemoizR.Tests/debug",
+  "Assemblies": [
+    "Nito.Collections.Deque.dll",
+    "Nito.Disposables.dll",
+    "Nito.AsyncEx.Tasks.dll",
+    "Nito.AsyncEx.Coordination.dll",
+    "MemoizR.StructuredAsyncLock.dll",
+    "MemoizR.dll",
+    "MemoizR.Reactive.dll",
+    "MemoizR.StructuredConcurrency.dll",
+    "MemoizR.Tests.dll"
+  ]
+}
