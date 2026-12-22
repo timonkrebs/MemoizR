@@ -828,7 +828,7 @@ Three complementary techniques, because no single one can prove a memory model:
 3. **Coyote systematic testing** — CI rewrites the assemblies and explores schedules exhaustively
    (within iteration budgets) for the single-memo storm, the two-level chain race and the two
    silent-mark races of §6.3 and §6.5. Caveat:
-   Coyote (1.7.x) cannot instrument .NET 9's `System.Threading.Lock`, so its heuristic hang
-   monitor is disabled for the chain test (the value assertion is the bug detector — validated to
+   Coyote does not control Nito.AsyncEx's `AsyncLock`, so its heuristic hang
+   monitor is disabled for the graph tests (the value assertion is the bug detector — validated to
    catch the I3 bug systematically); the static release/acquire arguments in §7 remain the
    authority for pure memory-model claims, as tests cannot prove visibility on a relaxed model.

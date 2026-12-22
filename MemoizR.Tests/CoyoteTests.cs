@@ -73,7 +73,7 @@ public class CoyoteTests
             return;
         }
 
-        // Potential-deadlock reporting stays disabled: the Coyote fork in use models
+        // Potential-deadlock reporting stays disabled: Coyote 1.8 models
         // System.Threading.Lock (CacheStateCell's gate), which is now fully scheduler
         // controlled, but MemoHandlR's mutex is Nito.AsyncEx's AsyncLock, whose async
         // coordination lives in an unrewritten third-party assembly. With that machinery
