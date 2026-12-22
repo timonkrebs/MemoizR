@@ -215,22 +215,27 @@ stateDiagram-v2
     CacheCheck --> CacheDirty : parent's value changed (diamond down-link, InvalidateFromParent, NO gen++)
     CacheCheck --> Evaluating : recompute needed (BeginEvaluation, NO gen++)
     CacheDirty --> Evaluating : recompute (BeginEvaluation, NO gen++)
-    Evaluating --> CacheDirty : Stale mid-recompute (Invalidate, gen++) — or paused, Execute threw (Force, gen++)
-    Evaluating --> CacheCheck : recompute threw (Force, gen++)
-    Evaluating --> CacheClean : TryCommitClean — ONLY if generation unchanged
+    Evaluating --> CacheDirty : Stale mid-recompute (Invalidate, gen++) — or paused (Force, gen++), Execute threw (Fail, gen++)
+    Evaluating --> CacheCheck : recompute threw (Fail, gen++) — CacheDirty before the first success or on outdated inputs
+    Evaluating --> CacheClean : TryCommitClean — ONLY if generation unchanged and no read replaced
     CacheCheck --> CacheClean : parent-check found no change — TryCommitClean, same condition
     CacheClean --> CacheClean : redundant commit (newer evaluation already committed)
 ```
+
+The diamond down-link can hit a node in any state, the diagram shows the usual one. What it means
+for a node that is Evaluating or already Clean is the subject of §6.5.
 
 Who writes the state, and under what:
 
 | Transition | API | Generation | Caller / lock context |
 |---|---|---|---|
-| escalate (Stale) | `Invalidate(s)` | **always `gen++`**, even when suppressed | `Set` cascade, renotify; inside `gate` (and `lock(this)` for reactions) |
+| escalate (Stale) | `Invalidate(s)` | **always `gen++`**, even when suppressed | `Set` cascade, renotify; inside `gate` (and `lock(this)` for reactions); straight to `CacheDirty` after a failed run (§6.4) |
 | diamond down-link | `InvalidateFromParent(s)` | **no bump** | a parent's `MarkObserversDirty` after recomputing to a changed value |
-| begin recompute | `BeginEvaluation()` | snapshot returned, no bump | node's own `Update`, under mutex + ContextLock |
-| unconditional set | `Force(s)` | `gen++` | constructor, pause path, catch paths |
-| commit | `TryCommitClean(token)` | commits iff `gen == token` | end of `Update` / `UpdateIfNecessary` |
+| begin pull | `BeginPull()` | snapshot returned, no bump | a memo's `UpdateIfNecessary`; observers may settle on the answer from here on (§6.3) |
+| begin recompute | `BeginEvaluation()` | snapshot returned, no bump | node's own `Update`, under mutex + ContextLock; starts the record of its reads (§6.5) |
+| unconditional set | `Force(s)` | `gen++` | constructor, pause path |
+| failed recompute | `Fail(token, s)` | `gen++` | catch paths; `CacheDirty` instead of `s` if the inputs are outdated (§6.5) |
+| commit | `TryCommitClean(token)` | commits iff `gen == token`; stays dirty if a parent replaced a value the evaluation read (§6.5) | end of `Update` / `UpdateIfNecessary` |
 | commit + recover | `CommitCleanOrRenotifyAsync(token)` | on refusal, re-propagates `Stale(CacheCheck)` to observers | final commits of cached nodes |
 
 The current state is exposed through a single `volatile` read so the fast path never takes the
@@ -271,15 +276,16 @@ sequenceDiagram
     deactivate C
     deactivate P
     deactivate S
-    Note over P,C: cascade STOPS at any node whose state<br/>did not escalate (observers were already told) —<br/>but the generation is bumped regardless (§6.3)
+    Note over P,C: cascade STOPS at any node whose observers were<br/>already told since its value was last asked for —<br/>but the generation is bumped regardless (§6.3)
 ```
 
 Two cascade properties matter later:
 
-- **Early termination**: if a node was already at least as dirty, its observers were notified
-  when it *first* reached that state, so propagation stops there. This is the termination
-  guarantee (no exponential re-walks of diamond-heavy DAGs) — and it is exactly what creates the
-  suppressed-notification window that §6.3 closes.
+- **Early termination**: if a node is already at least as dirty *and* its observers were notified
+  since somebody last asked for its value (and since a run last failed), propagation stops there.
+  This is the termination guarantee (no exponential re-walks of diamond-heavy DAGs) — and it is
+  exactly what creates the suppressed-notification window that §6.3 closes. Why the first condition
+  alone is not enough is part 3 of the same section.
 - **Reactions are push targets**: their `Stale` always (re)schedules the debounced update; the
   state cell decides later whether the update actually needs to execute.
 
@@ -317,8 +323,8 @@ This is a textbook lost update. It was reproduced deterministically
 the state transition, all under a tiny monitor (`gate`) that is never held across `await`:
 
 - every **invalidation** bumps the generation;
-- every **evaluation** snapshots the generation when it starts (`Generation` for the
-  parent-check phase, `BeginEvaluation` for the recompute itself);
+- every **evaluation** snapshots the generation when it starts (`BeginPull`, or `Generation` for a
+  reaction, for the parent-check phase, `BeginEvaluation` for the recompute itself);
 - the final **commit** succeeds only if the generation is untouched (`TryCommitClean(token)`).
 
 ```mermaid
@@ -338,7 +344,7 @@ sequenceDiagram
 The fast path never takes the gate — it reads the `volatile` state — so reads stay lock-free;
 only transitions pay the (uncontended, non-awaiting) monitor.
 
-### 6.3 The suppressed-Stale hole and the two-part fix
+### 6.3 The suppressed-Stale hole and the three-part fix
 
 The subtle failure mode: the cascade's early termination (§5) means a `Stale` that does **not**
 escalate a node's state also used to leave **no generation trace**. A node parked in its
@@ -387,8 +393,40 @@ flowchart TD
 ```
 
 This only runs on actual commit failures (a race already happened), so it adds nothing to the
-uncontended path, and it terminates: re-propagation recurses only through *escalations*, which
-are monotone on a finite DAG.
+uncontended path, and it terminates: re-propagation recurses only through nodes whose observers
+have not been told since their last pull, and telling them is what ends that.
+
+**Part 3 — stop only where the observers were told.** Early termination used to look at the node's
+own state: already this dirty, so its observers must know. Two paths break that inference:
+
+- A parent recomputed for somebody *else* marks the node dirty silently (§6.5). The cascade is not
+  atomic, so another flow can do that after it reached the parent and before it reaches the node,
+  where it then stopped. A map, reduce or race gets such marks without any concurrency, because it
+  stays subscribed to sources it no longer reads.
+- A pull can end without a commit. Below a faulted parent a node serves its last good value and
+  stays `CacheCheck`, and a caller can catch the exception and use a fallback. The observer that
+  asked commits Clean, the node it asked stays dirty. This needs no concurrency: a single fault
+  froze everything two levels below it.
+
+Either way the observers were Clean, and since every later cascade stopped at the same node, they
+stayed on the old value for good. The cell therefore keeps the fact itself (`notifiedInRound`): set
+by the invalidation that propagates, cleared as soon as observers can settle on an answer
+(`BeginPull` and the Clean commit).
+
+An observer can also settle without an answer. A run that fails has not asked the sources it did not
+get to, and whoever depends on it serves the last good value or a fallback until the next write. If
+that write came through one of those sources, it would stop there, for good again. So a run that
+fails starts a new *round* (`Context.NotificationRound`), in which every node tells its observers
+once more. The run after a failed one does so as it begins, because it is likely to fail as well and
+a write can arrive while it is still waiting. The round belongs to the context, because the sources
+that were not asked can be any number of levels up, and a race does not even know its sources. The
+price is that the first cascade of every round goes all the way.
+
+One case is left: during the *first* failed run, a write can come through a source that this run has
+not asked and that has told it about an earlier write already. It counts as a write before that run,
+so the last good value stays until the next one.
+
+Regression tests: `LostInvalidationTests`.
 
 ### 6.4 Subscription happens at capture time
 
@@ -403,6 +441,26 @@ node mid-evaluation, escalates it past `Evaluating` (bumping the generation), an
 refused — the standard recovery. The deferred `UpdateSourceAndObserverLinks` keeps its
 merge/removal job, re-adding only links that its own pruning removed (add-if-absent).
 Pinned by `Memo_FirstEvaluation_SetDuringSubscriptionWindow_IsNotLost`.
+
+A memo whose run **fails** keeps these links (`MemoBase.failedReads`). The next write to one of them
+can be the one it succeeds with, and an observer that settled on a fallback hears of that write only
+through the memo. (It used to forget everything it had read for the first time, so whatever depended
+on a memo that failed on its very first run never heard of it again.) It is only a subscription,
+though: `Sources` stay those of the last good value, so whoever reads that value neither waits for
+the source that failed nor runs it again. What only earlier failed runs have read goes when a failed
+run reads something new, so a memo that keeps failing on nodes of its own does not collect them. The
+next success drops the rest.
+
+Two gaps remain. If the run that reads something new fails before it gets to a source that only an
+earlier failed run had read, a write to that source goes unnoticed. And a memo whose very first run
+fails or is canceled before it has read anything is subscribed to nothing, so only a `Get` can bring
+it back.
+
+After a failed run, a parent scan cannot tell any more whether the memo is up to date. It finds what
+has changed since that run, but the value is from the one before, and it does not look at the links
+above at all. So every invalidation makes such a memo `CacheDirty`, and the next `Get` runs the
+computation again. (A memo that had failed on a new value of its source, because of a timeout, say,
+used to miss that value for good if the next write left the source as it was.)
 
 ### 6.5 The diamond rule: absorption without a bump
 
@@ -425,10 +483,45 @@ pointless second recompute of `c` on every diamond. So `InvalidateFromParent` es
 but leaves the generation alone, and `c`'s commit (which transitions the absorbed `Dirty` back to
 `Clean`) succeeds.
 
-Why this is safe cross-flow: a parent's value can only change because some `Set` ran, and that
-`Set`'s cascade independently bumped every transitive observer (suppressed or not — §6.3). Any
-evaluation of `c` whose snapshot predates that cascade is already doomed to a refused commit;
-any evaluation that started after it reads the fresh values.
+Absorbing the mark is only right if the evaluation has the value it announces. The parent can just
+as well be recomputed by *another* flow, after the cascade reached `a` and before it reaches `c`.
+If `c` had read the old value by then, absorbing would lose the write: the cascade that follows only
+brings `CacheCheck`, the parent scan finds a Clean `a`, and `c` keeps the outdated result for good.
+
+The generation cannot tell the two apart, because the mark leaves it alone. The reads can: a node
+publishes with its value how often it has changed under observers (`ValueChanges`), every read of a
+memo during an evaluation records that count, and a commit over a mark leaves the node `Dirty` if one
+of them has moved since. (It compares counts, not values, so a source that goes there and back in the
+meantime costs one more run.) An evaluation that *fails* follows the same rule (`Fail`): it falls back
+to the last good value only if its inputs were current. The record ends with the evaluation.
+
+A fault that the computation catches is an input, too. The fallback is outdated by whatever the
+source publishes next, even by the value it had before the fault, which counts as no change and marks
+nobody. So the evaluation also records which source it got a fault from and how many values that one
+has published by then (`RecordFault`), and this record outlives the commit: the parent scan consults
+it as well. Only the node that got the fault is affected. To every other observer an equal value
+remains no change. The first value a node ever publishes marks its observers in any case, `default(T)`
+included: whoever has settled before it did so on a fault.
+
+A commit on outdated inputs still counts, so whoever waits for the evaluation is released, and it is
+not treated like a refused one (§6.3) because there is nothing to announce. The write behind the new
+value has not reached `c` yet, or the generation would have changed. Its cascade still comes by,
+finds that `c`'s observers have not been told since the commit, and tells them (or re-runs `c` if it
+is a reaction). Only a parent that recovers from a fault, or a race that a parent scan finds changed,
+replaces a value without a write. Then no cascade follows: a memo that got the mark recomputes on its
+next `Get`, a reaction leaves it at what it acted on, and whoever is further down hears of it once
+that memo is read, or with the next write.
+
+The values of two kinds of source are not recorded: signals, whose `Set` reaches every direct
+observer with a bump, and races, which pass every invalidation on as `CacheDirty`, so that no parent
+scan can resolve it away. As long as nothing is written, one result of a race is as good as another,
+and a memo may keep the one it has. That is also why a race marks its observers only when a parent
+scan finds that it brings something else than the last time, and not when it is read: the memos over a
+race would outdate each other in turn, and one that reads two of them would never be cached. A fault
+is no result, though, so the first run that succeeds after one marks them in any case.
+
+Regression tests: `LostInvalidationTests`, and `ReplacedReadTests` for the other direction (a node
+that is up to date is cached).
 
 ---
 
@@ -470,8 +563,9 @@ sequenceDiagram
 
 - **No tearing for any `T`:** a generic `T` can be neither `volatile` nor `Volatile.Read` (the
   generic overload is class-constrained), and a wide struct could be read half-written. The
-  `ValueBox` is an immutable single-`readonly`-field class behind a `volatile` reference: writers
-  swap fully-constructed boxes; readers dereference once. (Regression:
+  `ValueBox` is an immutable class behind a `volatile` reference: writers swap fully-constructed
+  boxes; readers dereference once. What has to match the value (its causality evidence, the change
+  count of §6.5) travels in the same box. (Regression:
   `Memo_ConcurrentFastPathReads_NeverTearWideStruct`, a 16-byte struct whose halves must match.)
 - **Point-in-time, not stale:** a writer may dirty the memo immediately *after* the read — that
   read simply linearizes before the write, which is correct. A caller that needs its own prior
@@ -599,8 +693,9 @@ ReduceJob's parallel children write capture state under `Context.Lock` and read 
 whole resource group, the join is still awaited, and the faults are rethrown **aggregated**
 (`AggregateException`), never half-observed.
 
-`ConcurrentRace` opts out of all cache-state machinery: it recomputes on every `Get`, so a
-clobbered `Clean` can never produce a stale read — the simplest possible exemption from §6.
+`ConcurrentRace` opts out of the commit protocol: it recomputes on every `Get`, so a clobbered
+`Clean` can never produce a stale read — the simplest possible exemption from §6. All it keeps is
+whether its observers were told (§6.3, part 3).
 
 ---
 
@@ -674,10 +769,10 @@ Design points, each pinned by a test:
 | # | Invariant | Enforced by | Guarded by (tests) |
 |---|---|---|---|
 | I1 | At most one evaluation of a node at a time | node `mutex` | overlap gauge, lock stress |
-| I2 | A committed `Clean` reflects every invalidation that preceded it | generation snapshot/commit (§6.2) | `Memo_StaleDuringRecompute…`, Coyote chain |
+| I2 | A committed `Clean` reflects every invalidation that preceded it, a parent's silent mark included (after a failed recompute: the last good value) | generation snapshot/commit (§6.2), recorded reads (§6.5) | `Memo_StaleDuringRecompute…`, `LostInvalidationTests`, Coyote |
 | I3 | A suppressed `Stale` still blocks racing commits | unconditional `gen++` (§6.3) | `Memo_SuppressedStaleDuringParentCheck…` |
-| I4 | A refused commit cannot strand a descendant Clean-but-stale | renotify (§6.3) | chain stress, Coyote chain |
-| I5 | Same-flow diamond marks don't force redundant recomputes | `InvalidateFromParent`, no bump (§6.4) | `TestDiamondInvocations` |
+| I4 | Neither a refused commit nor a stopped cascade can strand a descendant Clean-but-stale | renotify, `notifiedInRound` (§6.3) | chain stress, `LostInvalidationTests`, Coyote |
+| I5 | Same-flow diamond marks don't force redundant recomputes | `InvalidateFromParent`, no bump (§6.5) | `TestDiamondInvocations` |
 | I6 | Fast-path reads are linearizable snapshots, never torn | volatile + `ValueBox` release/acquire (§7) | wide-struct + monotonicity stress |
 | I7 | A flow never deadlocks on its own ContextLock | flow-scoped reentrancy; impossible waits throw (§8) | recursion tests |
 | I8 | Lock handoff never corrupts the releasing flow's scope | `ReleaseWaiters` leaves `AsyncLocal` alone (§8) | `ReleasingFlow_DoesNotCorruptScope…` |
@@ -685,6 +780,7 @@ Design points, each pinned by a test:
 | I10 | Join is the barrier: post-`WhenAll` reads need no locks | fork/join (§10) | structured suite |
 | I11 | Scopes are cleaned up only by their creator | `CreateNewScopeIfNeeded` → `bool` (§2) | `Reaction_ResumeInsideActiveEvaluation…` |
 | I12 | Reaction side effects are ordered per node | reaction mutex (§11) | `Reaction_ExecutionsNeverOverlap…` |
+| I13 | Without further writes the graph comes to rest | a replaced read keeps a node dirty but schedules nothing (§6.5) | `ReplacedReadTests` |
 
 ## 13. The user boundary: Sendable values and dynamic isolation checks
 
@@ -713,10 +809,8 @@ An experimental **actor engine** (`CreateActorSignal`/`CreateActorMemoizR`,
 [ADR 0006](../adr/0006-actor-engine-prototype.md)) replaces layers 1–3 wholesale for its nodes:
 all bookkeeping runs as synchronous turns of a per-context `GraphActor`, leaving only the
 generation guard (§6, inherent to lazy memoization) and the two-volatile-field fast path (§7).
-Its read-evidence commit guard also closes a staleness window this document's engine leaves
-open — a `Stale` suppressed at an already-dirty node (§5's early termination) never reaches an
-observer whose down-link wired *after* the node went dirty; see the quarantined
-`LockEngine_UnprimedChainUnderStorm_StrandsStale_KnownIssue` regression test.
+Its read-evidence commit guard does the job of §6.5's recorded reads. It can compare generations
+instead of value changes, because a cascade is a single turn there and no mark can overtake it.
 
 ## 14. How this is verified
 
@@ -732,7 +826,8 @@ Three complementary techniques, because no single one can prove a memory model:
    asserted by *polling* (`TestHelpers.WaitForConvergenceAsync`); fixed delays are reserved for
    negative assertions ("nothing further may happen"), which cannot be polled.
 3. **Coyote systematic testing** — CI rewrites the assemblies and explores schedules exhaustively
-   (within iteration budgets) for the single-memo storm and the two-level chain race. Caveat:
+   (within iteration budgets) for the single-memo storm, the two-level chain race and the two
+   silent-mark races of §6.3 and §6.5. Caveat:
    Coyote (1.7.x) cannot instrument .NET 9's `System.Threading.Lock`, so its heuristic hang
    monitor is disabled for the chain test (the value assertion is the bug detector — validated to
    catch the I3 bug systematically); the static release/acquire arguments in §7 remain the

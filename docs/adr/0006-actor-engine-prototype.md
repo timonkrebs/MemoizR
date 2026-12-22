@@ -146,8 +146,8 @@ engine's `Signal.Set` follows the same rule). The regression test is
 ### Deliberate divergences from the lock engine
 
 - **Dirty-on-throw.** A failed computation parks the memo Dirty (always retried on the next
-  Get). The lock engine parks at CacheCheck, which can strand a *first-run* failure (no source
-  links exist to re-dirty it); that edge is untested there.
+  Get). The lock engine does that only before the first success. Later it parks at CacheCheck and
+  serves the last good value until the next write.
 - **No early break in the parent scan**, no prefix-optimized rewiring (full re-wire per commit),
   no `CancellationTokenSource` parameter, no labels, no `Untrack` — prototype scope.
 

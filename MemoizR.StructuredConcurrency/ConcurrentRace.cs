@@ -5,8 +5,9 @@ namespace MemoizR.StructuredConcurrency;
 // guard buys it nothing -- a Stale clobbered by its State=CacheClean can never cause a stale
 // READ, because the next Get recomputes regardless. For the same reason its Stale escalates
 // observers straight to CacheDirty: a race result is non-memoized, so observers cannot verify
-// "did it really change?" via a cheap re-check and must recompute. The inherited stateCell is
-// intentionally unused; State here is only a cycle-detection marker.
+// "did it really change?" via a cheap re-check and must recompute. The inherited stateCell only
+// keeps whether the observers know about the last Stale; State here is only a cycle-detection
+// marker.
 public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
 {
     private CacheState State { get; set; } = CacheState.CacheDirty;
@@ -14,6 +15,9 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
     private readonly IReadOnlyCollection<Func<IStructuredResourceGroup, I, Task<T>>> fns;
 
     CacheState IMemoizR.State { get => State; set => State = value; }
+
+    // Only touched under the node mutex.
+    private bool lastRunFailed;
 
     internal ConcurrentRace(
         Func<Task<I>> action,
@@ -83,6 +87,7 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
             catch
             {
                 Context.MarkStampCaptureUnverifiable(caller);
+                (caller as SignalHandlR)?.stateCell.RecordFault(this);
                 throw;
             }
         });
@@ -92,7 +97,11 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
     private async Task<(T Value, StampEvidence Evidence)> Update()
     {
         if (State == CacheState.Evaluating) throw new InvalidOperationException("Cyclic behavior detected");
-        var oldValue = Value;
+        stateCell.BeginPull();
+        if (lastRunFailed)
+        {
+            Context.StartNotificationRound(); // see SignalHandlR.BeginEvaluation
+        }
 
         /* Evaluate the reactive function body, dynamically capturing any other reactives used.
            The branch-aware frame additionally resets the ambient racing-branch tag: when THIS
@@ -130,10 +139,18 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
             var newValue = await job.Run(Context.CancellationTokenSource!.Token);
             PublishValueWithStamps(newValue, winnerCapture ?? Context.TakeStampCapture(this), winnerBranch);
             State = CacheState.CacheClean;
+            if (lastRunFailed)
+            {
+                // An observer that caught the fault has settled on a fallback of its own.
+                MarkObserversDirty();
+                lastRunFailed = false;
+            }
         }
         catch
         {
             State = CacheState.CacheDirty;
+            lastRunFailed = true;
+            Context.StartNotificationRound();
             throw;
         }
         finally
@@ -141,34 +158,37 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
             frame.Restore();
         }
 
-        // handles diamond dependencies if we're the parent of a diamond.
-        if (!Equals(oldValue, Value))
-        {
-            MarkObserversDirty();
-        }
-
         // The node mutex is still held: nothing can republish between the update above and this
         // box read, so the pair is the one this update produced.
         return ValueAndEvidence;
     }
 
-    // Same scaffold as Get; the recomputed value is awaited for effect and discarded.
+    // Same scaffold as Get; the recomputed value is awaited for effect and discarded. A different
+    // result marks the observers dirty only here, where one of them checks whether its sources
+    // changed. A Get must not: every read can bring a different result, so the memos over a race
+    // would outdate each other in turn, and one that reads two of them would never be cached.
     Task IMemoizR.UpdateIfNecessary()
     {
-        return Context.EvaluateUnderLockAsync(mutex, Update);
+        return Context.UpdateUnderLockAsync(mutex, async () =>
+        {
+            var oldValue = Value;
+            await Update();
+            if (!Equals(oldValue, Value))
+            {
+                MarkObserversDirty();
+            }
+        });
     }
 
     async Task IMemoizR.Stale(CacheState state)
     {
         // Like SignalHandlR.InvalidateAndPropagateAsync, an active write-wavefront observer
-        // (ADR 0007) overrides the already-dirty pruning: the cascade must reach downstream
+        // (ADR 0007) overrides the already-notified pruning: the cascade must reach downstream
         // reactions so the tagged write registers with them.
-        if (state <= State && !WavefrontFlow.IsActive)
+        if (!stateCell.Invalidate(state, Context.NotificationRound) && !WavefrontFlow.IsActive)
         {
             return;
         }
-
-        State = state > State ? state : State;
 
         await PropagateStaleToObserversAsync(CacheState.CacheDirty);
     }

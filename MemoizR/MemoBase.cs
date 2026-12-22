@@ -67,7 +67,11 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
 
     public Task<(T Value, StampEvidence Evidence)> GetWithEvidence() => ReadWithEvidence();
 
-    internal override async Task<(T Value, StampEvidence Evidence)> ReadWithEvidence()
+    internal override Task<(T Value, StampEvidence Evidence)> ReadWithEvidence() => ReadWithEvidence(null);
+
+    // isolatedReader: the reaction this read is for when it runs on a scope of its own, where no
+    // capturing reaction is installed (ReactionBuilder.EvaluateOnOwnScopeAsync).
+    internal async Task<(T Value, StampEvidence Evidence)> ReadWithEvidence(IMemoHandlR? isolatedReader)
     {
         ActorFlowGuards.RejectLockNodeReadInsideActorComputation();
 
@@ -84,7 +88,7 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
         var scope = Context.GetOrCreateScope();
         if (State == CacheState.CacheClean && scope.CurrentReaction == null)
         {
-            return ValueAndEvidence;
+            return ReadFor(isolatedReader);
         }
 
         // A clean TRACKED read takes the leaf-signal path: no node mutex (ADR 0002's rationale
@@ -142,8 +146,11 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
                             // recorded for this read. A caller that catches this fault and
                             // publishes a fallback would otherwise publish evidence silently
                             // omitting a real control-flow dependency -- so its capture is
-                            // marked unverifiable before the fault propagates.
+                            // marked unverifiable before the fault propagates. The caller's cell
+                            // keeps the fault for the same reason: once we recover, that
+                            // fallback is outdated.
                             Context.MarkStampCaptureUnverifiable(scope.CurrentReaction);
+                            (scope.CurrentReaction as SignalHandlR)?.stateCell.RecordFault(this);
                             throw;
                         }
                     }
@@ -155,7 +162,7 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
                     // capture instead of contributing a stamp: unverifiability is contagious,
                     // or a consumer could trust evidence partly built on a value nobody can
                     // vouch for.
-                    var (value, sourceEvidence) = ValueAndEvidence;
+                    var (value, sourceEvidence) = ReadFor(scope.CurrentReaction ?? isolatedReader);
                     if (sourceEvidence.Unverifiable)
                     {
                         Context.MarkStampCaptureUnverifiable(scope.CurrentReaction);
@@ -191,7 +198,7 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
 
         // Snapshot the generation up front: if a Stale invalidates us while we check parents or
         // recompute, the final commit below must not mark us Clean over it.
-        var token = stateCell.Generation;
+        var token = stateCell.BeginPull();
 
         // If we are potentially dirty, see if a parent has actually changed value.
         var parentFault = State == CacheState.CacheCheck ? await ScanParentsForDirty() : null;
@@ -222,6 +229,14 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
     // Whether any evaluation ever committed a value. Only touched under the node mutex.
     private bool hasComputedOnce;
 
+    // What failed runs have read beyond our Sources, which stay those of our last value. We keep the
+    // down-links to it (the capture has wired them), because the next write to it can be the one we
+    // succeed with, and an observer that settled on a fallback hears of it only through us. The
+    // parent scan leaves it alone: whoever reads our last good value must not wait for the source
+    // that failed, or run it again. Stays empty for a ConcurrentMap, whose children capture on
+    // scopes of their own: it never gives up a down-link. Only touched under the node mutex.
+    private IMemoHandlR[] failedReads = [];
+
     /** run the computation, updating the cached value */
     private async Task Update()
     {
@@ -239,20 +254,32 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
 
         // Mark Evaluating and snapshot the generation; commit Clean below only if no Stale
         // invalidates us while the computation runs.
-        var token = stateCell.BeginEvaluation();
+        var token = BeginEvaluation();
+        var changed = false;
         try
         {
             var newValue = await ComputeAsync();
+            // Before publishing, so that whoever reads the new value has it counted as a change
+            // already (ReadFor), but no longer as a part of the computation: a user Equals can read
+            // nodes, too. ValuesEqual itself can be costly (sequence comparisons), so skip it when
+            // nobody is listening. Our first value is news even if it is default(T): whoever has
+            // settled without one did so on our fault.
+            scope.CurrentReaction = null;
+            changed = Observers.Length > 0 && (!hasComputedOnce || !ValuesEqual(oldValue, newValue));
             hasComputedOnce = true;
             // Publish the value with the joined captured stamps in one box swap, then Clean
             // early so lock-free fast-path readers can serve the new value while the links are
             // rewired; the trailing commit below re-confirms after the diamond propagation.
-            PublishValueWithCapturedStamps(newValue);
+            PublishValueWithCapturedStamps(newValue, changed);
             TryCommitCleanAndNotify(token);
 
             if (RewireOwnLinks)
             {
                 UpdateSourceAndObserverLinks();
+            }
+            if (failedReads.Length > 0)
+            {
+                ReplaceFailedReads([]);
             }
         }
         catch
@@ -263,20 +290,16 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
             // value -- a CacheCheck would let the next Get commit Clean over default(T) and
             // serve fabricated data forever -- so stay Dirty: every Get retries the computation
             // and surfaces the error until one succeeds.
-            stateCell.Force(hasComputedOnce ? CacheState.CacheCheck : CacheState.CacheDirty);
-
-            // Unsubscribe the eager capture-time down-links this failed run added for sources
-            // that are not among our kept dependencies: the links are never rewired (links keep
-            // the PREVIOUS run's set), so without this they would dirty us forever for reads the
-            // last good value never depended on.
-            var self = (IMemoizR)this;
-            foreach (var got in scope.CurrentGets)
+            //
+            // What only earlier failed runs have read goes when this one has read something new, or a
+            // memo that keeps failing on nodes of its own would collect them. Otherwise it stays:
+            // this run may just have been cut short.
+            IMemoHandlR[] reads = [.. scope.CurrentGets.Except(Sources)];
+            if (reads.Except(failedReads).Any())
             {
-                if (!Sources.Contains(got))
-                {
-                    got.RemoveObserver(self);
-                }
+                ReplaceFailedReads(reads);
             }
+            FailEvaluation(token, hasComputedOnce ? CacheState.CacheCheck : CacheState.CacheDirty);
             throw;
         }
         finally
@@ -284,10 +307,8 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
             frame.Restore();
         }
 
-        // handles diamond dependencies if we're the parent of a diamond. Iterating an empty
-        // Observers array is a no-op, but ValuesEqual itself can be costly (sequence comparisons),
-        // so skip it when nobody is listening.
-        if (Observers.Length > 0 && !ValuesEqual(oldValue, Value))
+        // handles diamond dependencies if we're the parent of a diamond.
+        if (changed)
         {
             MarkObserversDirty();
         }
@@ -297,6 +318,15 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
         // case the commit is dropped, the node stays dirty for the next Get, and observers that
         // raced us to Clean are re-notified.
         await CommitCleanOrRenotifyAsync(token);
+    }
+
+    private void ReplaceFailedReads(IMemoHandlR[] reads)
+    {
+        foreach (var source in failedReads.Except(Sources).Except(reads))
+        {
+            source.RemoveObserver(this);
+        }
+        failedReads = reads;
     }
 
     /// <summary>

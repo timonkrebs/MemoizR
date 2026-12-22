@@ -4,7 +4,7 @@ namespace MemoizR.Reactive;
 // ReactionBase.Stale. A Set's invalidation cascade runs synchronously on the writing flow, so
 // the tag reaches every transitively invalidated reaction with no extra plumbing -- the same
 // AsyncLocal pattern as RaceBranchFlow. Backed by the core's WavefrontFlow holder, whose
-// presence also tells the core's cascade not to prune at already-dirty nodes (a pruned cascade
+// presence also tells the core's cascade not to prune at already-notified nodes (a pruned cascade
 // would hide the tagged write from downstream registrations).
 internal static class TransitionFlow
 {

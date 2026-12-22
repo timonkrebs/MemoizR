@@ -192,7 +192,7 @@ public abstract class ReactionBase : SignalHandlR, IMemoizR, IDisposable
         // fault record against later registrations.
         if (parentFault != null)
         {
-            if (stateCell.State != CacheState.CacheClean)
+            if (stateCell.LastCleanCommitToken < token)
             {
                 RecordStabilizationFault(token, parentFault);
             }
@@ -230,7 +230,7 @@ public abstract class ReactionBase : SignalHandlR, IMemoizR, IDisposable
 
         // Mark Evaluating and snapshot the generation so a Stale during Execute escalates past
         // Evaluating (bumping the generation) and blocks the commit below.
-        var token = stateCell.BeginEvaluation();
+        var token = BeginEvaluation();
         try
         {
             // isPaused may have flipped between the top-of-method guard and here.
@@ -246,15 +246,15 @@ public abstract class ReactionBase : SignalHandlR, IMemoizR, IDisposable
             }
             catch (Exception exception)
             {
-                stateCell.Force(CacheState.CacheDirty);
+                FailEvaluation(token, CacheState.CacheDirty);
                 // A reaction has no pull path: if a FIRST run throws with no links wired, no
                 // future Set could ever re-trigger it -- orphaned forever -- so wire whatever it
                 // captured. A RE-run that throws keeps its previous links untouched instead:
                 // rewiring from the partial capture would strip the not-yet-read tail (or
                 // everything, when the body threw before its first read), and a Set on those
                 // sources would never revive the reaction. Stale-but-kept links only cost a
-                // spurious re-run, which the next successful pass prunes. Memos deliberately do
-                // neither: they keep their links and retry via the pull path on the next Get.
+                // spurious re-run, which the next successful pass prunes. A memo keeps its previous
+                // links and those to what it captured (see MemoBase.failedReads).
                 if (Sources.Length == 0)
                 {
                     UpdateSourceAndObserverLinks();

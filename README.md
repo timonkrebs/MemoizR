@@ -246,8 +246,7 @@ var r = f.BuildReaction().CreateReaction(m1, v =>
 
 The Swift-actor-style core suggested by issue #36: graph bookkeeping runs as serialized turns of
 a per-context `GraphActor` instead of under locks, while computations stay parallel. Same
-semantics, no monitors, no deadlock surface — plus a read-evidence commit guard that closes a
-staleness window the lock engine leaves open:
+semantics, no monitors, no deadlock surface — plus a read-evidence commit guard:
 
 ```cs
 var f = new MemoFactory();

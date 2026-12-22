@@ -172,4 +172,74 @@ public class CoyoteTests
         var result = await m.Get();
         if (result != 40) throw new Exception($"m.Get() expected 40, but got {result}");
     }
+
+    // The two ways a write got lost between nodes when another flow recomputed a parent before the
+    // cascade had passed it on (see LostInvalidationTests): the parent's silent mark stopped the
+    // cascade, or an evaluation committed Clean over it. Unlike the scenarios above, these check the
+    // graph as it settled, because one more write can heal a stranded node and hide the loss.
+    [Fact]
+    public void TestCascadeBehindSilentMarkWithCoyote() => ExploreUntilSettled(TestCascadeBehindSilentMarkIteration);
+
+    [Fact]
+    public void TestSilentMarkDuringEvaluationWithCoyote() => ExploreUntilSettled(TestSilentMarkDuringEvaluationIteration);
+
+    private static void ExploreUntilSettled(Func<Task> iteration)
+    {
+        if (!IsCoyoteRewritten(typeof(MemoFactory).Assembly))
+        {
+            return;
+        }
+
+        // Same uncontrolled Nito.AsyncEx caveat as TestChainLostUpdateWithCoyote. Both races need a
+        // few preemptions at exact places, which prioritized scheduling hits far earlier than the
+        // default random walk.
+        var configuration = Configuration.Create()
+            .WithTestingIterations(1000)
+            .WithPrioritizationStrategy(false, 3)
+            .WithDeadlockTimeout(100)
+            .WithPotentialDeadlocksReportedAsBugs(false);
+        var engine = TestingEngine.Create(configuration, iteration);
+        engine.Run();
+        if (engine.TestReport.NumOfFoundBugs > 0)
+        {
+            var bug = engine.TestReport.BugReports.First();
+            throw new Exception($"Coyote found a bug: {bug}");
+        }
+    }
+
+    private static async Task TestCascadeBehindSilentMarkIteration()
+    {
+        var f = new MemoFactory();
+        var s = f.CreateSignal(1);
+        var p = f.CreateMemoizR(async () => await s.Get());
+        var c = f.CreateMemoizR(async () => await p.Get());
+        var d = f.CreateMemoizR(async () => await c.Get()); // the mark on c is invisible from here
+        await d.Get();
+
+        await Task.WhenAll(
+            Task.Run(async () => await s.Set(2)),
+            Task.Run(async () => await p.Get()));
+
+        var result = await d.Get();
+        if (result != 2) throw new Exception($"d.Get() expected 2, but got {result}");
+    }
+
+    private static async Task TestSilentMarkDuringEvaluationIteration()
+    {
+        var f = new MemoFactory();
+        var s = f.CreateSignal(1);
+        var t = f.CreateSignal(0);
+        var p = f.CreateMemoizR(async () => await s.Get());
+        var c = f.CreateMemoizR(async () => await p.Get() * 10 + await t.Get());
+        await c.Get();
+        await t.Set(1); // c has to recompute while p is still clean
+
+        await Task.WhenAll(
+            Task.Run(async () => await c.Get()),
+            Task.Run(async () => await s.Set(2)),
+            Task.Run(async () => { await p.Get(); await p.Get(); }));
+
+        var result = await c.Get();
+        if (result != 21) throw new Exception($"c.Get() expected 21, but got {result}");
+    }
 }

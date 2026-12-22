@@ -41,6 +41,11 @@ public abstract class SignalHandlR : IMemoHandlR
     // recompute state), they just carry the tiny unused cell so the protocol lives in one place.
     internal readonly CacheStateCell stateCell = new(CacheState.CacheClean);
 
+    // How often our value changed under observers, and how many values we have published at all.
+    // Value nodes read both from the box of the value.
+    internal virtual int ValueChanges => 0;
+    internal virtual int Publications => 0;
+
     /// <summary>
     /// Stable per-context identity for causality stamps (issue #39): signals appear in stamps
     /// under this id, and derived nodes key their per-source stamp map by it.
@@ -182,8 +187,8 @@ public abstract class SignalHandlR : IMemoHandlR
             {
                 // Internal listeners must not throw (see IStabilizationListener); a fault
                 // escaping here would corrupt the committing evaluation's control flow
-                // (e.g. MemoBase.Update's catch would strip capture-time links for a value
-                // that WAS published). Swallowed like resource-disposal faults.
+                // (e.g. MemoBase.Update's catch would treat a run as failed whose value WAS
+                // published). Swallowed like resource-disposal faults.
             }
         }
     }
@@ -295,11 +300,10 @@ public abstract class SignalHandlR : IMemoHandlR
         }
     }
 
-    // Escalate this node's dirtiness (a Stale) and, if the state escalated, propagate CacheCheck
-    // to our observers. The generation is bumped even when the state was already at least this
-    // dirty (see CacheStateCell.Invalidate); propagation is skipped then because the observers
-    // were already notified when this node first reached that state -- an observer that commits
-    // Clean inside the race window is re-notified by CommitCleanOrRenotifyAsync instead.
+    // Escalate this node's dirtiness (a Stale) and propagate CacheCheck to our observers, unless
+    // they were already notified since our value was last asked for. The generation is bumped in
+    // either case (see CacheStateCell.Invalidate); an observer that commits Clean inside the race
+    // window is re-notified by CommitCleanOrRenotifyAsync instead.
     // EXCEPT when a write-wavefront observer is active (ADR 0007): a pruned cascade would hide
     // the tagged write from the downstream reactions' registrations, so it always propagates
     // (see WavefrontFlow).
@@ -307,7 +311,7 @@ public abstract class SignalHandlR : IMemoHandlR
     // not pay for an async state machine.
     internal Task InvalidateAndPropagateAsync(CacheState state)
     {
-        if (!stateCell.Invalidate(state) && !WavefrontFlow.IsActive)
+        if (!stateCell.Invalidate(state, Context.NotificationRound) && !WavefrontFlow.IsActive)
         {
             return Task.CompletedTask;
         }
@@ -329,10 +333,10 @@ public abstract class SignalHandlR : IMemoHandlR
     // Commit Clean against the snapshotted generation. If the commit is refused because an
     // invalidation landed mid-evaluation, this node stays dirty for its next Get/update -- but an
     // observer may have committed Clean against our pre-invalidation value in the same window
-    // (the invalidation cascade stops at already-dirty nodes, so it can have missed the observer
-    // entirely), so re-notify the observers; for a reaction observer this also re-schedules its
-    // debounced update. Without this, a node whose commit lost the race could leave a descendant
-    // cached-stale with nothing ever re-dirtying it.
+    // (the invalidation cascade stops at nodes that already passed one on, so it can have missed
+    // the observer entirely), so re-notify the observers; for a reaction observer this also
+    // re-schedules its debounced update. Without this, a node whose commit lost the race could
+    // leave a descendant cached-stale with nothing ever re-dirtying it.
     // Non-async, with a lock-free pre-check: if the state is already Clean, either this very
     // token's early commit succeeded (every invalidation escalates the state away from Clean, so
     // Clean here implies an unchanged generation) or a newer evaluation committed -- in both
@@ -346,6 +350,24 @@ public abstract class SignalHandlR : IMemoHandlR
         }
 
         return PropagateStaleToObserversAsync();
+    }
+
+    // Begin an evaluation (see CacheStateCell.BeginEvaluation). After a failed one this one is likely
+    // to fail as well, and a write that arrives in the meantime must not be stopped at a source that
+    // this run is not going to ask.
+    internal int BeginEvaluation()
+    {
+        if (stateCell.LastEvaluationFailed)
+        {
+            Context.StartNotificationRound();
+        }
+        return stateCell.BeginEvaluation();
+    }
+
+    internal void FailEvaluation(int token, CacheState newState)
+    {
+        Context.StartNotificationRound();
+        stateCell.Fail(token, newState);
     }
 
     // The CacheCheck parent scan shared by MemoBase.UpdateIfNecessary and
@@ -373,6 +395,12 @@ public abstract class SignalHandlR : IMemoHandlR
                 }
             }
 
+            // A source that recovers to its last value marks nobody, but we have worked without it.
+            if (stateCell.IsFaultOutdated)
+            {
+                stateCell.InvalidateFromParent(CacheState.CacheDirty);
+            }
+
             if (stateCell.State == CacheState.CacheDirty)
             {
                 break;
@@ -396,7 +424,8 @@ public abstract class MemoHandlR<T> : SignalHandlR
     // generation. The read is therefore a linearizable snapshot, not an eventually-consistent one.
     // The causality evidence rides in the same box (issue #39): the stamp AND the per-source map
     // describing which signal versions the value reflects are published in the same atomic swap,
-    // so neither can ever be paired with a neighbouring publication's value.
+    // so neither can ever be paired with a neighbouring publication's value. The same goes for the
+    // number of value changes that ReadFor records.
     private volatile ValueBox valueBox = new(default!, StampEvidence.None);
 
     internal T Value => valueBox.Value;
@@ -408,6 +437,20 @@ public abstract class MemoHandlR<T> : SignalHandlR
     internal Task<T> CachedValueTask => valueBox.CompletedTask;
 
     public override StampEvidence Evidence => valueBox.Evidence;
+
+    internal override int ValueChanges => valueBox.Changes;
+    internal override int Publications => valueBox.Publications;
+
+    // The read of a memo. Another flow can recompute the memo while the reader is still evaluating,
+    // so the reader's cell keeps how often the value had changed, to notice when it is replaced
+    // (see CacheStateCell.TryCommitClean). Signals and races need no record: they tell every
+    // direct observer about a write as CacheDirty, which a parent scan cannot resolve away.
+    internal (T Value, StampEvidence Evidence) ReadFor(IMemoHandlR? reader)
+    {
+        var box = valueBox;
+        (reader as SignalHandlR)?.stateCell.RecordRead(this, box.Changes);
+        return (box.Value, box.Evidence);
+    }
 
     // The (value, evidence) pair of one publication -- a single volatile box read, never torn.
     internal (T Value, StampEvidence Evidence) ValueAndEvidence
@@ -447,16 +490,17 @@ public abstract class MemoHandlR<T> : SignalHandlR
     // Publish a computed value together with the evidence captured during the evaluation that
     // produced it. Shared by MemoBase and ConcurrentRace; the race passes the capture it closed
     // at winner selection.
-    internal void PublishValueWithCapturedStamps(T value) => PublishValueWithStamps(value, Context.TakeStampCapture(this));
+    internal void PublishValueWithCapturedStamps(T value, bool changed) => PublishValueWithStamps(value, Context.TakeStampCapture(this), changed: changed);
 
-    internal void PublishValueWithStamps(T value, StampCapture capture, int winningBranch = 0)
+    internal void PublishValueWithStamps(T value, StampCapture capture, int winningBranch = 0, bool changed = false)
     {
         // A stamps-disabled context publishes the shared Unverifiable evidence: the capture is
         // always empty there, and sealing it would produce None -- an honest-looking "depends
         // on nothing" claim no disabled context can actually make.
+        var previous = valueBox;
         valueBox = new ValueBox(value, Context.StampsEnabled
             ? StampEvidence.FromCapture(capture, winningBranch)
-            : StampEvidence.UnverifiableEvidence);
+            : StampEvidence.UnverifiableEvidence, changed ? previous.Changes + 1 : previous.Changes, previous.Publications + 1);
     }
 
     internal MemoHandlR(Context context) : base(context)
@@ -506,10 +550,12 @@ public abstract class MemoHandlR<T> : SignalHandlR
         return pair;
     }
 
-    private sealed class ValueBox(T value, StampEvidence evidence)
+    private sealed class ValueBox(T value, StampEvidence evidence, int changes = 0, int publications = 0)
     {
         public readonly T Value = value;
         public readonly StampEvidence Evidence = evidence;
+        public readonly int Changes = changes;
+        public readonly int Publications = publications;
 
         // Benign race: two concurrent creations produce interchangeable completed tasks over
         // the same immutable box, so no synchronization is needed.
