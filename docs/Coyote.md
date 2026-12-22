@@ -72,7 +72,8 @@ dotnet test --no-build --filter "FullyQualifiedName~CoyoteTests"
 ```
 
 The tests detect the rewrite and run the full exploration
-(`WithTestingIterations(100)`); if Coyote finds a bug they throw `Coyote found a bug: ...`.
+(`WithTestingIterations`, 100 or 2,000 schedules); if Coyote finds a bug they throw
+`Coyote found a bug: ...`.
 
 > **Important:** only run the *systematic* tests against rewritten assemblies. The rest of the
 > suite is timing-sensitive and the rewrite's per-operation instrumentation changes timing and

@@ -191,11 +191,11 @@ public class CoyoteTests
         }
 
         // Same uncontrolled Nito.AsyncEx caveat as TestChainLostUpdateWithCoyote. Both races need a
-        // few preemptions at exact places, which prioritized scheduling hits far earlier than the
-        // default random walk.
+        // few preemptions at exact places. Delay bounding hits the rarer one about once in 300
+        // schedules, the random walk and prioritized scheduling only about once in 2,000.
         var configuration = Configuration.Create()
-            .WithTestingIterations(1000)
-            .WithPrioritizationStrategy(false, 3)
+            .WithTestingIterations(2000)
+            .WithDelayBoundingStrategy(false, 3)
             .WithDeadlockTimeout(100)
             .WithPotentialDeadlocksReportedAsBugs(false);
         var engine = TestingEngine.Create(configuration, iteration);
