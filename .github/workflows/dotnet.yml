@@ -43,8 +43,10 @@ jobs:
       run: dotnet test --no-build --verbosity normal --filter "FullyQualifiedName!~CoyoteTests"
     - name: Install Coyote CLI
       run: |
-        # Keep in step with the Microsoft.Coyote packages in Directory.Packages.props.
-        dotnet tool install --global Microsoft.Coyote.CLI --version 1.8.0
+        # Keep in step with the Microsoft.Coyote packages in Directory.Packages.props. The tool
+        # comes for several .NET versions and only rewrites assemblies for the one it runs on.
+        # Without --framework it takes the newest SDK on the runner.
+        dotnet tool install --global Microsoft.Coyote.CLI --version 1.8.0 --framework net10.0
         echo "$HOME/.dotnet/tools" >> $GITHUB_PATH
     - name: Coyote Rewrite
       # One run over all assemblies, Nito.AsyncEx included. Rewritten one by one, their

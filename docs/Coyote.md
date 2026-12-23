@@ -26,10 +26,12 @@ The whole suite runs against normal assemblies; the systematic tests skip themse
 ### 1. Install the Coyote CLI (once)
 
 ```bash
-dotnet tool install --global Microsoft.Coyote.CLI --version 1.8.0
+dotnet tool install --global Microsoft.Coyote.CLI --version 1.8.0 --framework net10.0
 ```
 
-The version has to match the `Microsoft.Coyote.*` packages in `Directory.Packages.props`.
+The version has to match the `Microsoft.Coyote.*` packages in `Directory.Packages.props`, and the
+framework has to match the tests. Without `--framework` the tool runs on the newest installed SDK,
+and on .NET 11 it refuses to rewrite net10.0 assemblies.
 
 ### 2. Build
 
