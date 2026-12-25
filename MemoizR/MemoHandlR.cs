@@ -389,9 +389,9 @@ public abstract class SignalHandlR : IMemoHandlR
             {
                 var update = memoizR.UpdateIfNecessary(); // UpdateIfNecessary can change our state
                 await update.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                if (update.IsFaulted)
+                if (!update.IsCompletedSuccessfully)
                 {
-                    parentFault ??= update.Exception!.InnerException ?? update.Exception;
+                    parentFault ??= update.Exception?.InnerException ?? new TaskCanceledException(update);
                 }
             }
 

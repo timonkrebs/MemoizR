@@ -491,6 +491,38 @@ public class TransitionTests
         Assert.False(t.IsPending);
     }
 
+    // The source was cut short, so nobody knows whether it has a new value. That used to count as "it
+    // has none": the reaction went on showing the old value, and the transition had settled.
+    [Fact(Timeout = 10000)]
+    public async Task Transition_OverAReactionWhoseSourceWasCancelled_FaultsSettled()
+    {
+        var f = new MemoFactory();
+        var s = f.CreateSignal(1);
+        var slow = new RecomputeGate();
+        var map = f.CreateConcurrentMap(async group =>
+        {
+            var v = await s.Get();
+            await slow.PauseIfArmedAsync();
+            group.Token.ThrowIfCancellationRequested();
+            return v;
+        });
+        var shown = 0;
+        var r = f.BuildReaction().CreateReaction(map, values => Volatile.Write(ref shown, values.Single()));
+        await TestHelpers.WaitForConvergenceAsync(() => Volatile.Read(ref shown) == 1 && !r.IsPendingSnapshot);
+
+        slow.Arm();
+        var t = f.BeginTransition();
+        await s.Set(2);
+        t.Dispose();
+        await slow.ReadDone;
+        map.Cancel();
+        slow.Proceed();
+
+        var aggregate = await Assert.ThrowsAsync<AggregateException>(() => t.Settled);
+        Assert.IsType<TaskCanceledException>(Assert.Single(aggregate.InnerExceptions));
+        GC.KeepAlive(r);
+    }
+
     [Fact(Timeout = 5000)]
     public async Task Transition_OldFault_DoesNotSettleANewerRegistration()
     {
