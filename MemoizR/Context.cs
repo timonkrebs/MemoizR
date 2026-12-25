@@ -534,6 +534,10 @@ public class Context
         return MintAndPinScope();
     }
 
+    // For work that is no part of the evaluation that has started it: every read and write in it gets a
+    // scope of its own, as at the top level.
+    internal static void ForgetScope() => AsyncLocalScope.Value = 0;
+
     /// <summary>
     /// Whether the current async flow is inside a MemoizR-serialized graph evaluation, i.e. it
     /// holds its flow's evaluation lock (in either mode). A flow with no pinned scope cannot hold

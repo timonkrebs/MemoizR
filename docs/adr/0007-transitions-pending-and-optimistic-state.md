@@ -252,6 +252,10 @@ Where the landed code deliberately deviates from the sketches above:
 - The action sketch's explicit `Confirm` step was dropped: a run's patches are removed
   unconditionally when the body ends, so "confirm" is simply the body writing the source of
   truth before returning — one less concept, same lifecycle table.
+- A run's body gets no graph scope, so every read and write in it gets one of its own, as at the top
+  level. On the scope of the flow that starts the run (an update of a reaction, say) its writes would
+  count as nested in that one and be refused. And on one scope for the whole body, two parallel reads
+  would wait for each other for good if one needs the memo that the other is computing.
 - `CreateAction` uses a plain per-run `CancellationTokenSource` instead of depending on
   `MemoizR.StructuredConcurrency`; an overload wrapping a structured resource group can be
   layered in that assembly later without touching the Reactive types.

@@ -238,6 +238,88 @@ public class OptimisticTests
         Assert.Equal(10, await optimistic.Get());
     }
 
+    // One read is about to need the memo that the other one has just asked for. With one scope for both,
+    // each would hold the lock that the other waits for.
+    [Theory(Timeout = 10000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Action_ReadingTwoMemosAtOnce_GetsBoth(bool startedByAReaction)
+    {
+        var f = new MemoFactory();
+        var s = f.CreateSignal(1);
+        var slow = new RecomputeGate();
+        slow.Arm();
+        var inner = f.CreateMemoizR(async () => await s.Get());
+        var outer = f.CreateMemoizR(async () =>
+        {
+            await slow.PauseIfArmedAsync();
+            return await inner.Get() * 10;
+        });
+        var values = (Outer: 0, Inner: 0);
+        var load = f.CreateAction<int>(async (_, _) =>
+        {
+            var first = outer.Get();
+            await slow.ReadDone;
+            var second = inner.Get();
+            slow.Proceed();
+            values = (await first, await second);
+        });
+        var run = new TaskCompletionSource<ActionRun>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r = startedByAReaction ? f.CreateReaction(s, v => run.SetResult(load.Run(v))) : null;
+        if (!startedByAReaction)
+        {
+            run.SetResult(load.Run(1));
+        }
+
+        await (await run.Task).Completion.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.Equal((10, 1), values);
+        GC.KeepAlive(r);
+    }
+
+    // The body used to inherit the identity of the flow that starts the action, here an update of a
+    // reaction. Its writes then counted as nested in each other, and the lock refused the second one
+    // instead of letting it wait.
+    [Fact(Timeout = 10000)]
+    public async Task Action_StartedByAReaction_CanWriteTwoSignalsAtOnce()
+    {
+        var f = new MemoFactory();
+        var a = f.CreateEagerRelativeSignal(0);
+        var b = f.CreateEagerRelativeSignal(0);
+        using var firstIsWriting = new ManualResetEventSlim();
+        using var proceed = new ManualResetEventSlim();
+        var save = f.CreateAction<int>(async (value, _) =>
+        {
+            var first = Task.Run(() => a.Set(_ =>
+            {
+                firstIsWriting.Set();
+                proceed.Wait();
+                return value;
+            }));
+            firstIsWriting.Wait();
+            var second = Task.Run(() => b.Set(_ => value));
+            await Task.WhenAny(second, Task.Delay(100)); // time to be refused
+            proceed.Set();
+            await Task.WhenAll(first, second);
+        });
+        var draft = f.CreateSignal(0);
+        var run = new TaskCompletionSource<ActionRun>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r = f.BuildReaction().CreateReaction(draft, v =>
+        {
+            if (v > 0)
+            {
+                run.SetResult(save.Run(v));
+            }
+        });
+        await TestHelpers.WaitForConvergenceAsync(() => !r.IsPendingSnapshot);
+
+        await draft.Set(5);
+        await (await run.Task).Completion;
+
+        Assert.Equal((5, 5), (await a.Get(), await b.Get()));
+        GC.KeepAlive(r);
+    }
+
     [Fact]
     public void CreateAction_StrictMode_HoldsThePayloadToTheSendableBar()
     {

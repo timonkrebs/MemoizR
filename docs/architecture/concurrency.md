@@ -123,6 +123,8 @@ Flow identity is carried by `AsyncLocal<double>` keys:
   a memo's fn).
 - `Context.ForceNewScope()` unconditionally mints a fresh scope — used by structured-concurrency
   children that must *not* share their parent's dependency capture (§8).
+- `Context.ForgetScope()` leaves the flow without one — used by the body of an action, which is no part
+  of the evaluation that has started it and can read in parallel.
 - The `Context.ReactionScope` getter is **lock-free**: it resolves the current flow's scope from
   a `ConcurrentDictionary` of weak references (resurrecting a collected scope atomically via a
   `GetOrAdd`/`TryUpdate` loop); a flow with no pinned key gets a throwaway scope per access.

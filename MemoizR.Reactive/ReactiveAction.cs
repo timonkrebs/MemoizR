@@ -52,8 +52,10 @@ public sealed class ReactiveAction<TPayload>
             TransitionFlow.Current = transition;
             // The detached body also inherits the CALLER's lock-scope key: a Run issued from
             // inside a graph evaluation would make the body's Sets recursive acquisitions of
-            // the caller's held ContextLock. A forced fresh scope gives the body its own.
-            var scope = context.ForceNewScope();
+            // the caller's held ContextLock. Nor may the body have one scope for all it does: of two
+            // parallel reads, one can need the memo that the other is computing, and each would hold
+            // the lock that the other waits for.
+            Context.ForgetScope();
             try
             {
                 await body(payload, ctx).ConfigureAwait(false);
@@ -67,8 +69,6 @@ public sealed class ReactiveAction<TPayload>
                 // makes Settled mean "the UI reflects the final outcome, patches gone".
                 await ctx.DropPatchesAsync().ConfigureAwait(false);
                 transition.Dispose();
-                context.CleanScope();
-                GC.KeepAlive(scope);
                 if (Interlocked.Decrement(ref runningCount) == 0)
                 {
                     pendingPublisher.Publish();

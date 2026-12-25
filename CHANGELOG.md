@@ -132,6 +132,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   outdated value, and memos could depend on each other in a circle. Every child now has a capture of
   its own, like the children of a `ConcurrentMap`. (Other reads that one computation does in parallel,
   with `Task.WhenAll` or in the branches of a `ConcurrentRace`, can still get mixed up like that.)
+- The body of an action can read and write in parallel. Of two reads, one could need the memo that the
+  other was computing; both then hung for good, and so did everybody else who read these memos. If a
+  reaction had started the action, a write threw as long as another read or write of the body was still
+  running.
 - Debounced reaction updates no longer capture the scheduling thread's SynchronizationContext for their continuation, so creating a reaction (or setting a signal) on a UI thread no longer evaluates the dependency graph on that thread (#13)
 
 ## [0.1.0] - 2023-10-06
