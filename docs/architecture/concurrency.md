@@ -108,7 +108,14 @@ lazily). Both arrays are only ever **swapped wholesale** — never mutated in pl
 makes their lock-free reads safe (§4, discipline 3).
 
 A `MemoFactory` owns one `Context`; factories constructed with the same context key share a
-`Context` through a static weak map, so independent factories are fully isolated by default.
+`Context` through a static weak map, so independent factories are isolated by default. A node looks
+for its reader in the scope of its *own* context, so it could never tell a computation of another one
+about a change. A memo, map, reduce or race that reads such a node therefore gets an
+`InvalidOperationException` (`Context.RejectReaderOfAnotherContext`), unless the read is wrapped in
+`Untrack` of the reader's factory. (One that runs next to another read of the same computation, or on a
+flow that does not inherit the `ExecutionContext`, can slip through.) Only a reaction can depend on
+nodes of another factory: `CreateReaction` names them, so it registers with them itself. What the body
+of an `AdvancedReaction` or the action of a `Reaction` reads there is a snapshot.
 
 ---
 
@@ -132,7 +139,8 @@ Flow identity is carried by `AsyncLocal<double>` keys:
   `Context.Lock` is *not* involved — nothing may assume scope resolution is serialized with
   `CheckDependenciesTheSame`. Because entries are only weakly held, every evaluation keeps its
   scope in a strong local (with `GC.KeepAlive`) for as long as it relies on the scope's — and
-  thus its `ContextLock`'s — identity.
+  thus its `ContextLock`'s — identity. The key of a flow is the same for all contexts, but each one
+  registers its own scope under it.
 
 Each `ReactionScope` carries the flow's **dependency-capture state** (`CurrentReaction`,
 `CurrentGets`, `CurrentGetsIndex`) and the flow's **`ContextLock`**. The lock being *per-flow* is
@@ -679,7 +687,7 @@ flowchart LR
 - **Monitors never wrap an `await`** (the compiler rejects `await` under `lock`), so they
   cannot participate in any cross-task cycle.
 - **Whoever holds a `Context.Lock` takes no second one.** A write can reach a reaction of another
-  context. If that needed the lock of the reaction's context, two such writes could wait for each
+  context (§1). If that needed the lock of the reaction's context, two such writes could wait for each
   other. The reaction enters its evaluation scope when its update starts, which is after the write.
 - The reaction mutex (§11) is acquired *before* the ContextLock, the same order as `Get`.
 
@@ -823,7 +831,7 @@ Design points, each pinned by a test:
 | I6 | Fast-path reads are linearizable snapshots, never torn | volatile + `ValueBox` release/acquire (§7) | wide-struct + monotonicity stress |
 | I7 | A flow never deadlocks on its own ContextLock | flow-scoped reentrancy; impossible waits throw (§8) | recursion tests |
 | I8 | Lock handoff never corrupts the releasing flow's scope | `ReleaseWaiters` leaves `AsyncLocal` alone (§8) | `ReleasingFlow_DoesNotCorruptScope…` |
-| I9 | No lock-order cycles | child→parent mutexes, down-paths take monitors only and never two `Context.Lock`s, monitors never await (§9) | Coyote, suite under load |
+| I9 | No lock-order cycles | child→parent mutexes, down-paths take monitors only and never two `Context.Lock`s, monitors never await (§9) | Coyote, suite under load, `Reactions_OnEachOthersFactory…` |
 | I10 | Join is the barrier: post-`WhenAll` reads need no locks | fork/join (§10) | structured suite |
 | I11 | Scopes are cleaned up only by their creator | `CreateNewScopeIfNeeded` → `bool` (§2) | `Reaction_ResumeInsideActiveEvaluation…` |
 | I12 | Reaction side effects are ordered per node | reaction mutex (§11) | `Reaction_ExecutionsNeverOverlap…` |

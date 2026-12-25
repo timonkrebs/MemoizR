@@ -31,6 +31,8 @@ public abstract class ReactionBase : SignalHandlR, IMemoizR, IDisposable
 
     public TimeSpan DebounceTime { protected get; init; }
 
+    internal override bool CanBeObserved => false;
+
     // Written by a parent's diamond down-link; absorbed (not generation-bumped) during our own eval.
     CacheState IMemoizR.State { get => stateCell.State; set => stateCell.InvalidateFromParent(value); }
 

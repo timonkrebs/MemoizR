@@ -46,6 +46,9 @@ public abstract class SignalHandlR : IMemoHandlR
     internal virtual int ValueChanges => 0;
     internal virtual int Publications => 0;
 
+    // Whether others can depend on us, which is every node but a reaction.
+    internal virtual bool CanBeObserved => true;
+
     /// <summary>
     /// Stable per-context identity for causality stamps (issue #39): signals appear in stamps
     /// under this id, and derived nodes key their per-source stamp map by it.
@@ -526,6 +529,9 @@ public abstract class MemoHandlR<T> : SignalHandlR
             {
                 SetValueUnstamped(value);
             }
+            // A reaction of another context registers under the lock of that one, gets a scope (which is a
+            // barrier as well), and then reads. So it finds the new value, or we find it.
+            Interlocked.MemoryBarrier();
             PropagateStaleToObservers(CacheState.CacheDirty, cascade);
         });
     }
@@ -576,6 +582,7 @@ public abstract class MemoHandlR<T> : SignalHandlR
             return ValueAndEvidence;
         }
 
+        Context.RejectReaderOfAnotherContext();
         var scope = Context.GetOrCreateScope();
         if (scope.CurrentReaction == null)
         {

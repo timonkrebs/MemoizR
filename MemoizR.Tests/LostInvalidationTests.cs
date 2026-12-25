@@ -831,12 +831,14 @@ public class LostInvalidationTests
         Assert.Equal(1, evaluations);
     }
 
-    // Several dependencies are read on flows of their own, outside the reaction's capture. The reaction
-    // leaves it at what it acted on, but then every write that reaches it has to make it run.
+    // Several dependencies, or a single one of another factory, are read on flows of their own, outside
+    // the reaction's capture. The reaction leaves it at what it acted on, but then every write that
+    // reaches it has to make it run.
     [Theory(Timeout = 10000)]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Reaction_ActingOnAValueItsParentReplaced_RunsWithTheNextWrite(bool parentIsClean)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task Reaction_ActingOnAValueItsParentReplaced_RunsWithTheNextWrite(bool parentIsClean, bool parentIsOfAnotherFactory)
     {
         var f = new MemoFactory();
         var (p, replaceP) = MemoOverARace(f);
@@ -857,7 +859,7 @@ public class LostInvalidationTests
                 finish.Wait(5000);
             }
         }
-        var r = f.CreateReaction(q, p, (_, v) => Act(v));
+        var r = parentIsOfAnotherFactory ? new MemoFactory().CreateReaction(p, Act) : f.CreateReaction(q, p, (_, v) => Act(v));
         Assert.True(await Task.Run(() => acting.Wait(5000)));
         await replaceP();
         finish.Set();

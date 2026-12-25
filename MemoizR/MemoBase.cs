@@ -85,6 +85,7 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
             return ValueAndEvidence;
         }
 
+        Context.RejectReaderOfAnotherContext();
         var scope = Context.GetOrCreateScope();
         if (State == CacheState.CacheClean && scope.CurrentReaction == null)
         {

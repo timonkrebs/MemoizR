@@ -136,4 +136,34 @@ public class ContextScopeTests
         Assert.True(ctx.RegisteredScopeCount <= 3,
             $"scope registry grew to {ctx.RegisteredScopeCount} entries; dead flows are not being pruned");
     }
+
+    // A flow that another context has pinned gets a scope here as well. A context that meets no others
+    // (a store that the reactions of other factories observe) has to drop the dead ones, too.
+    [RetryFact(3, 200)]
+    public async Task ScopeRegistry_StaysBounded_AcrossDeadFlowsOfAnotherContext()
+    {
+        var ctx = new Context();
+        var other = new Context();
+
+        for (var i = 0; i < 30; i++)
+        {
+            await Task.Run(ReadOnAFlowOfTheOther);
+        }
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        await Task.Run(ReadOnAFlowOfTheOther);
+
+        Assert.True(ctx.RegisteredScopeCount <= 3,
+            $"scope registry grew to {ctx.RegisteredScopeCount} entries; dead flows of another context are not being pruned");
+
+        void ReadOnAFlowOfTheOther()
+        {
+            other.ForceNewScope();
+            _ = ctx.ReactionScope;
+            other.CleanScope();
+        }
+    }
 }

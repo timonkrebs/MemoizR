@@ -52,6 +52,7 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
     internal override Task<(T Value, StampEvidence Evidence)> ReadWithEvidence()
     {
         ActorFlowGuards.RejectLockNodeReadInsideActorComputation();
+        Context.RejectReaderOfAnotherContext();
         return Context.EvaluateUnderLockAsync(mutex, async () =>
         {
             // The capturing computation this read belongs to, resolved BEFORE Update installs

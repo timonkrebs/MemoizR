@@ -76,8 +76,8 @@ scope — a last-write-wins overwrite would hand them different `ContextLock`s.
 ### 3. Amortized registry sweeping
 
 Scopes are held weakly, but the dictionary *entries* must still be removed. Instead of sweeping
-on every registration, the sweep now fires only when the registrations since the last sweep
-rival the table size — O(1) amortized per mint, table bounded by ~2× the live-flow count. In between
+with every new entry, the sweep now fires only when the new entries since the last sweep
+rival the table size — O(1) amortized per entry, table bounded by ~2× the live-flow count. In between
 nobody counts the entries either: `Count` takes every lock of the dictionary, and one that has been
 large keeps them for good.
 

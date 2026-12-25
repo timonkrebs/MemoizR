@@ -281,6 +281,11 @@ protected override void OnInitialized()
 }
 ```
 
+State that several circuits share needs a factory of its own, created inside of a singleton service.
+(Do not register that one as a `MemoFactory`. It would compete with the one that each circuit gets from
+`AddMemoizR`, and the last registration wins.) Components can bind to its nodes directly, but a memo or
+an optimistic state of a circuit cannot read them: it would not hear about a change.
+
 Reactions owned by services rather than components can target a renderer dispatcher directly
 with `f.AddBlazorDispatcher(dispatcher)`. A runnable end-to-end demo — optimistic todo list
 with instant projection, a pending-driven submit button, and live rollback on server rejection

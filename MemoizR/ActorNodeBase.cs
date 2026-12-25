@@ -58,7 +58,7 @@ internal static class ActorFlowGuards
     // it asks for (it clears CurrentReaction, so the capture predicate goes quiet).
     public static void RejectUntrackedReadInsideLockComputation()
     {
-        if (LockEngineFlow.EvaluatingContext.Value is { IsComputationCapturing: true })
+        if (LockEngineFlow.Reader.Value is { IsCapturing: true })
         {
             throw new InvalidOperationException(
                 "An actor-engine node was read from inside a lock-engine computation. The two engines " +

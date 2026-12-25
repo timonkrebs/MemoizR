@@ -119,7 +119,7 @@ public sealed class ReactionBuilder
         var enumerator = new AsyncEnumerator<T> { GetNext = tcs.Task };
         var reaction = Build(async () =>
         {
-            var result = await memo.Get();
+            var result = await ReadSingleDependencyAsync(memo);
             var oldTsc = tcs;
             var newTcs = new TaskCompletionSource<T>();
             tcs = newTcs;
@@ -164,12 +164,29 @@ public sealed class ReactionBuilder
     {
         foreach (var dependency in dependencies)
         {
-            var unwrapped = dependency is INodeBackedGetR backed ? backed.Node : dependency;
-            if (unwrapped is IMemoHandlR handler)
+            if (Unwrap(dependency) is IMemoHandlR handler)
             {
                 memoFactory.Context.CheckDependenciesTheSame(handler);
             }
         }
+    }
+
+    private static object Unwrap(object dependency) => dependency is INodeBackedGetR backed ? backed.Node : dependency;
+
+    internal static bool IsOfAnotherFactory(object dependency, MemoFactory memoFactory) =>
+        Unwrap(dependency) is SignalHandlR node && node.Context != memoFactory.Context;
+
+    // A single dependency needs no scope of its own, so this is a plain tracked read. Only that a node
+    // of another factory does not find us then (see Context.RejectReaderOfAnotherContext): we have to
+    // register at it like the overloads with several dependencies do.
+    private Task<T> ReadSingleDependencyAsync<T>(IStateGetR<T> memo)
+    {
+        if (IsOfAnotherFactory(memo, memoFactory))
+        {
+            RegisterDependencies(memo);
+            return EvaluateOnOwnScopeAsync(memo);
+        }
+        return memo.Get();
     }
 
     // Evaluate one dependency on its own pinned scope. The parallel sibling evaluations and the
@@ -263,7 +280,7 @@ public sealed class ReactionBuilder
     {
         return Build(async () =>
         {
-            var v1 = await memo.Get();
+            var v1 = await ReadSingleDependencyAsync(memo);
             await InvokeActionAsync(() => action(v1));
         });
     }

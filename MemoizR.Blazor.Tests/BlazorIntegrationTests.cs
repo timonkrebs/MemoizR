@@ -87,6 +87,23 @@ public class BlazorIntegrationTests
         Assert.Equal(rendersAtDispose, Volatile.Read(ref renders));
     }
 
+    // AddMemoizR registers one factory per circuit, so state that circuits share belongs to another one.
+    [Fact(Timeout = 5000)]
+    public async Task ReactionBinder_OnStateOfAnotherFactory_FollowsIt()
+    {
+        var dispatcher = Dispatcher.CreateDefault();
+        var shared = new MemoFactory().CreateSignal(1);
+        var snapshot = 0;
+        using var binder = new ReactionBinder(new MemoFactory(), work => dispatcher.InvokeAsync(work), () => { });
+        binder.Bind(shared, value => Volatile.Write(ref snapshot, value));
+        await WaitForConvergenceAsync(() => Volatile.Read(ref snapshot) == 1);
+
+        await shared.Set(2);
+
+        await WaitForConvergenceAsync(() => Volatile.Read(ref snapshot) == 2);
+        Assert.Equal(2, Volatile.Read(ref snapshot));
+    }
+
     [Fact(Timeout = 5000)]
     public async Task ReactionBinder_DrivesPendingIndicators()
     {

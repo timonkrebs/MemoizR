@@ -181,6 +181,28 @@ public class AtomicWriteTests
         GC.KeepAlive(r);
     }
 
+    // A reaction of another factory does not wait for the write. It registers and then reads, so the
+    // write has to publish its value before it looks for observers.
+    [Fact(Timeout = 10000)]
+    public async Task Reaction_CreatedInTheMiddleOfAWriteToAnotherFactory_ShowsIt()
+    {
+        var s = new MemoFactory().CreateSignal(1);
+        var gate = new CascadeGate();
+        s.AddObserver(gate);
+        var shown = 0;
+
+        var r = await InTheMiddleOf(() => s.Set(2), gate, async () =>
+        {
+            var r = new MemoFactory().BuildReaction().CreateReaction(s, v => Volatile.Write(ref shown, v));
+            await TestHelpers.WaitForConvergenceAsync(() => Volatile.Read(ref shown) != 0 && !r.IsPendingSnapshot);
+            return r;
+        });
+
+        await TestHelpers.WaitForConvergenceAsync(() => Volatile.Read(ref shown) == 2, 1000);
+        Assert.Equal(2, Volatile.Read(ref shown));
+        GC.KeepAlive(r);
+    }
+
     // The function is user code, so nobody else may have to wait until it is done.
     [Fact(Timeout = 10000)]
     public async Task Set_WhoseFunctionIsStillRunning_DoesNotBlockOtherWrites()

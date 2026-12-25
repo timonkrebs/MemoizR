@@ -73,6 +73,7 @@ public class Context
             var existing = AsyncReactionScopes.GetOrAdd(key, freshRef);
             if (ReferenceEquals(existing, freshRef))
             {
+                SweepWhenDue();
                 return fresh;
             }
             if (existing.TryGetTarget(out var live))
@@ -453,7 +454,13 @@ public class Context
     private void RegisterScope(double key, ReactionScope scope)
     {
         AsyncReactionScopes.TryAdd(key, new(scope)); // fresh random key: cannot collide
+        SweepWhenDue();
+    }
 
+    // Belongs to every new entry. A flow is pinned for all contexts at once, so one that only ever meets
+    // the flows of others (a store that the reactions of other factories observe) mints no scope itself.
+    private void SweepWhenDue()
+    {
         // Sweep policy: while the table is small (<= 64 entries) sweep on every registration --
         // an O(64)-bounded scan, so dead flows are pruned promptly. Past that, sweep only when
         // the registrations since the last sweep rival the table size: pruning a LARGE table on
@@ -499,6 +506,24 @@ public class Context
     internal void CleanScope()
     {
         AsyncReactionScopes.TryRemove(AsyncLocalScope.Value, out _);
+    }
+
+    // A node looks for its reader on the scope of its own context, so it cannot tell a computation of
+    // another one about a change: whatever that caches would stay outdated. A reaction caches nothing,
+    // and only Resume and Transition.Settled pass its exceptions on, so it just gets the value. The
+    // scope alone does not tell who is reading: if a reaction reads a memo of its own in parallel, that
+    // one is capturing there meanwhile.
+    internal void RejectReaderOfAnotherContext()
+    {
+        if (LockEngineFlow.Reader.Value is { CanBeObserved: true } reader && reader.Context != this && reader.IsCapturing)
+        {
+            throw new InvalidOperationException(
+                "A computation read a node that belongs to another MemoFactory. That node cannot tell it " +
+                "about a change, so it, or whoever reads it, would keep an outdated value. Create nodes " +
+                "that must depend on each other from one factory, or share a context by key " +
+                "(new MemoFactory(\"sharedKey\")), or wrap the read in Untrack of the computation's " +
+                "factory for a deliberately untracked snapshot.");
+        }
     }
 
     internal void CheckDependenciesTheSame(IMemoHandlR memoHandlR)

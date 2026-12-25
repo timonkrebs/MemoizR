@@ -99,6 +99,17 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
     very end: its patches stay until then, and both would be visible.
   - The run sees the `AsyncLocal` values (`CultureInfo.CurrentCulture`, `Activity.Current`, the current
     user) of the write that has opened the debounce, no longer those of the last one.
+- A memo, `ConcurrentMap`, `ConcurrentMapReduce` or `ConcurrentRace` that reads a node of another
+  `MemoFactory` throws an `InvalidOperationException` (within an `AggregateException` if a child of a
+  map, reduce or race reads it). The node cannot tell it about a change, so a memo kept an outdated
+  value until something else made it run again. A race runs on every `Get` and was up to date, but
+  whoever cached its result was not. `CreateOptimistic` throws right away if its source belongs to
+  another factory. Share a context by key (`new MemoFactory("sharedKey")`), or wrap the read in
+  `Untrack` of the reader's factory if a snapshot is enough. (If a computation does several reads in
+  parallel, one of another factory can slip through.) `CreateReaction` can depend on nodes of other
+  factories, now also on a single one. (What the body of a `CreateAdvancedReaction` reads there is only
+  a snapshot.) But a reaction on a memo that throws just does not run. `Transition.Settled` passes the
+  exception on.
 - Flows that share a factory get in each other's way less. Every `Get` that has to compute registers its
   flow with the context, and used to count all registered flows on that occasion, which takes every lock
   of the table. Four flows, each of which writes and reads a chain of ten memos of its own, now need
@@ -161,6 +172,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   outdated value, and memos could depend on each other in a circle. Every child now has a capture of
   its own, like the children of a `ConcurrentMap`. (Other reads that one computation does in parallel,
   with `Task.WhenAll` or in the branches of a `ConcurrentRace`, can still get mixed up like that.)
+- With every run of a reaction that depends on nodes of another factory, that factory kept about 100
+  bytes per such node for good.
 - Memos that had been dropped stayed among the observers of their sources. If a memo creates others
   whenever it runs, that list grew with every run, and every write walked over all of it.
 - The body of an action can read and write in parallel. Of two reads, one could need the memo that the
