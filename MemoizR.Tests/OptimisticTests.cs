@@ -205,7 +205,7 @@ public class OptimisticTests
         });
 
         var run = act.Run("a");
-        await TestHelpers.WaitForConvergenceAsync(() => optimistic.Get().Result.Count == 1);
+        await TestHelpers.WaitForConvergenceAsync(() => optimistic.Get().Result.Contains("a (pending)"));
         Assert.Equal(new[] { "a (pending)" }, await optimistic.Get());
 
         server.SetResult();
