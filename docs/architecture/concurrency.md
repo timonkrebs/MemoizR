@@ -824,7 +824,7 @@ Design points, each pinned by a test:
 | # | Invariant | Enforced by | Guarded by (tests) |
 |---|---|---|---|
 | I1 | At most one evaluation of a node at a time | node `mutex` | overlap gauge, lock stress |
-| I2 | A committed `Clean` reflects every invalidation that preceded it, a parent's silent mark included (after a failed recompute: the last good value) | generation snapshot/commit (§6.2), recorded reads (§6.5) | `Memo_StaleDuringRecompute…`, `LostInvalidationTests`, Coyote |
+| I2 | A committed `Clean` reflects every invalidation that preceded it, a parent's silent mark included (after a failed recompute: the last good value) | generation snapshot/commit (§6.2), recorded reads (§6.5) | `Memo_StaleDuringRecompute…`, `LostInvalidationTests`, `RandomGraphTests`, Coyote |
 | I3 | A suppressed `Stale` still blocks racing commits | unconditional `gen++` (§6.3) | `Memo_SuppressedStaleDuringParentCheck…` |
 | I4 | Neither a refused commit nor a stopped cascade can strand a descendant Clean-but-stale | renotify, `notifiedInRound` (§6.3) | chain stress, `LostInvalidationTests`, Coyote |
 | I5 | Same-flow diamond marks don't force redundant recomputes | `InvalidateFromParent`, no bump (§6.5) | `TestDiamondInvocations` |
@@ -870,7 +870,7 @@ instead of value changes.
 
 ## 14. How this is verified
 
-Three complementary techniques, because no single one can prove a memory model:
+Four complementary techniques, because no single one can prove a memory model:
 
 1. **Deterministic interleaving tests** — `TaskCompletionSource` gates (created with
    `RunContinuationsAsynchronously`) park an evaluation at the exact instruction where a race
@@ -881,7 +881,11 @@ Three complementary techniques, because no single one can prove a memory model:
    Probabilistic, but they sweep interleavings no one thought to gate. Convergence is always
    asserted by *polling* (`TestHelpers.WaitForConvergenceAsync`); fixed delays are reserved for
    negative assertions ("nothing further may happen"), which cannot be polled.
-3. **Coyote systematic testing** — CI rewrites the assemblies and explores schedules exhaustively
+3. **Random graphs** — `RandomGraphTests` plays small random graphs for ten seconds: one writer per
+   signal, several readers, reactions, transitions, nodes that fail. Whenever a graph is at rest, every
+   node must have the value of a computation from scratch. A failure names the seed that brings the same
+   graph and the same operations again.
+4. **Coyote systematic testing** — CI rewrites the assemblies and explores schedules exhaustively
    (within iteration budgets) for the single-memo storm, the two-level chain race, `Invalidate`
    against a recompute, two writes that meet in the same memos (§5), and two races of a write with a
    parent that is recomputed for somebody else (§6.5). Those two come back only if a write is no longer
