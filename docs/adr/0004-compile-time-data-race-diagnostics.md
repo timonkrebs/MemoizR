@@ -115,10 +115,10 @@ evaluation lock in upgradeable mode** is an exclusive-inside-upgradeable acquisi
 write inside a read of the same graph is a feedback loop, and waiting would deadlock). The rule
 surfaces that runtime exception at build time.
 
-Host scoping follows the lock semantics exactly: `CreateMemoizR`, `CreateConcurrentMapReduce`
-(its children share the parent flow's scope), and the reaction builders are flagged;
-`CreateConcurrentMap` and `CreateConcurrentRace` are **not**, because their children run on
-forced fresh scopes where the same-flow conflict does not exist. A Set whose target signal
+Host scoping follows the lock semantics exactly: `CreateMemoizR`, `CreateConcurrentMapReduce` and
+`CreateConcurrentRace` (their children share the parent flow's ContextLock), and the reaction
+builders are flagged; `CreateConcurrentMap` is **not**, because each of its children has a
+ContextLock of its own, where the same-flow conflict does not exist. A Set whose target signal
 *provably* belongs to a **different context** than the host is not flagged either — the write
 locks the target's own context, where the computing graph holds nothing, so the runtime does
 not throw. Both factories must resolve (through receiver chains and same-tree initializers) to

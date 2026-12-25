@@ -9,8 +9,8 @@ namespace MemoizR.Analyzers;
 // evaluation lock in upgradeable mode is an exclusive-inside-upgradeable acquisition, which the
 // AsyncAsymmetricLock deliberately converts into an InvalidOperationException (a write inside a
 // read of the same graph is a feedback loop, and waiting would deadlock). This rule surfaces
-// that runtime exception at build time. Hosts whose children run on forced fresh scopes
-// (ConcurrentMap, ConcurrentRace) are excluded -- see FactoryMethods.IsSameFlowEvaluationHost.
+// that runtime exception at build time. ConcurrentMap is excluded, because each of its children has
+// a ContextLock of its own -- see FactoryMethods.IsSameFlowEvaluationHost.
 [DiagnosticAnalyzer(LanguageNames.CSharp)]
 public sealed class SetInsideComputationAnalyzer : DiagnosticAnalyzer
 {

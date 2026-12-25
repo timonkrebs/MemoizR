@@ -344,11 +344,10 @@ public class StructuredConcurrencyTests
         Assert.Equal(6, x.ElementAt(2));
     }
 
-    // Dependency tracking through the reduce job's *parallel* children: unlike the results job,
-    // they share the parent flow's scope, and the sources they read are accumulated across
-    // concurrently running tasks (CurrentGets under Context.Lock, folded under the job Lock --
-    // the very path that needs the volatile ReactionScope fields). Every signal read by any
-    // child must end up observed, so a later Set on either re-dirties the node.
+    // Dependency tracking through the reduce job's *parallel* children: the sources they read are
+    // accumulated across concurrently running tasks (CurrentGets under Context.Lock, folded under
+    // the job Lock). Every signal read by any child must end up observed, so a later Set on either
+    // re-dirties the node.
     [Fact(Timeout = 5000)]
     public async Task ConcurrentMapReduce_ObservesSignalsReadByParallelChildren()
     {
@@ -368,9 +367,58 @@ public class StructuredConcurrencyTests
         Assert.Equal(22, await sum.Get());
     }
 
-    // ConcurrentMap sibling of the CMR test above: its children run on FORCED per-child scopes
-    // (RewireOwnLinks is false -- the results job wires the links), which is the other half of
-    // the structured dependency-tracking design.
+    // The children used to share one capture. While one of them was computing a memo, what the others
+    // read counted as a source of that memo: the reduction did not hear of the next write.
+    [Fact(Timeout = 10000)]
+    public async Task ConcurrentMapReduce_KeepsWhatAChildReads_WhileAnotherOneComputesAMemo()
+    {
+        var f = new MemoFactory();
+        var v1 = f.CreateSignal(1);
+        var v2 = f.CreateSignal(10);
+        var isComputing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hasRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var memo = f.CreateMemoizR(async () =>
+        {
+            isComputing.TrySetResult();
+            await hasRead.Task;
+            return await v1.Get();
+        });
+        var sum = f.CreateConcurrentMapReduce(
+            async _ => await memo.Get(),
+            async _ =>
+            {
+                await isComputing.Task;
+                var value = await v2.Get();
+                hasRead.TrySetResult();
+                return value;
+            });
+        Assert.Equal(11, await sum.Get());
+        Assert.Equal<IMemoHandlR>([v1], memo.Sources);
+
+        await v2.Set(20);
+        Assert.Equal(21, await sum.Get());
+        await v1.Set(2);
+        Assert.Equal(22, await sum.Get());
+    }
+
+    // The runtime side of MZR003: a child still belongs to the evaluation that has started it.
+    [Fact(Timeout = 10000)]
+    public async Task ConcurrentMapReduce_SetInAChild_Throws()
+    {
+        var f = new MemoFactory();
+        var v = f.CreateSignal(1);
+        var reduce = f.CreateConcurrentMapReduce(async _ =>
+        {
+            await v.Set(2);
+            return await v.Get();
+        });
+
+        var e = await Assert.ThrowsAsync<AggregateException>(reduce.Get);
+        Assert.IsType<InvalidOperationException>(e.InnerException);
+        Assert.Equal(1, await v.Get());
+    }
+
+    // ConcurrentMap sibling of ConcurrentMapReduce_ObservesSignalsReadByParallelChildren.
     [Fact(Timeout = 5000)]
     public async Task ConcurrentMap_ObservesSignalsReadByParallelChildren()
     {
@@ -603,8 +651,7 @@ public class StructuredConcurrencyTests
     }
 
     // ConcurrentMapReduce sibling of the dedup pin above (its reduce job has the same
-    // HandleSubscriptions). Its children share the parent flow scope rather than forced per-child
-    // scopes -- the other half of the structured wiring design.
+    // HandleSubscriptions).
     [Fact(Timeout = 10000)]
     public async Task ConcurrentMapReduce_TwoChildrenReadSameSignal_WiresItOnce_AndInvalidates()
     {

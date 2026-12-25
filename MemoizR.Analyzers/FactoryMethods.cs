@@ -40,10 +40,10 @@ internal static class FactoryMethods
     // Hosts whose computations deterministically throw on a Set of their own graph (MZR003): in
     // the lock engine because the flow holds the evaluation lock in upgradeable mode, in the
     // actor engine because ActorSignal.Set rejects flows with an active capture frame.
-    // ConcurrentMap children DO run on forced fresh scopes (StructuredResultsJob.ForceNewScope)
-    // and are excluded; ConcurrentMapReduce and ConcurrentRace children share their parent flow's
-    // scope (StructuredRaceJob does not force scopes, and its resolver runs on the parent flow),
-    // so they are included.
+    // ConcurrentMap children each have a ContextLock of their own (StructuredResultsJob) and are
+    // excluded; ConcurrentMapReduce and ConcurrentRace children share the one of their parent flow
+    // (StructuredReduceJob passes it on, StructuredRaceJob does not force scopes, and its resolver
+    // runs on the parent flow), so they are included.
     public static bool IsSameFlowEvaluationHost(IMethodSymbol method)
     {
         return IsMemoFactoryMethod(method, "CreateMemoizR", "CreateActorMemoizR")

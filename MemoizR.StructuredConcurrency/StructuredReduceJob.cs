@@ -27,9 +27,14 @@ public sealed class StructuredReduceJob<T> : OwnedStructuredJob<T>
     // keep Cognitive Complexity in budget.
     private async Task ExecuteFn(Func<IStructuredResourceGroup, Task<T>> x, StructuredResourceGroup resourceGroup)
     {
-        // Children share the owning Get's flow scope (kept alive by that Get's strong local);
-        // resolve it once instead of re-probing the registry per access.
-        var scope = context.ReactionScope;
+        // A capture of its own, as in StructuredResultsJob: on a shared one, a memo that a sibling is
+        // computing would take what we read for a source of its own, and the reduction would lose it.
+        // The ContextLock stays that of the evaluation, so a Set in here still throws. The local is the
+        // only strong root of the scope.
+        var evaluation = context.ReactionScope;
+        var scope = context.ForceNewScope();
+        scope.ContextLock = evaluation.ContextLock;
+        scope.CurrentReaction = owner;
         try
         {
             var r = await x(resourceGroup);
@@ -43,6 +48,15 @@ public sealed class StructuredReduceJob<T> : OwnedStructuredJob<T>
             cancellationTokenSource.Cancel();
             throw;
         }
+        finally
+        {
+            // If the run fails, MemoBase looks there for what it has read.
+            lock (Lock)
+            {
+                evaluation.CurrentGets = [.. evaluation.CurrentGets, .. scope.CurrentGets];
+            }
+        }
         AccumulateSourcesAndObservers(scope);
+        GC.KeepAlive(scope);
     }
 }

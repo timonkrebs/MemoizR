@@ -11,6 +11,8 @@
   observer re-notification on a refused commit) and moved `CurrentGets`/`CurrentGetsIndex`
   back to rule 2: `StructuredReduceJob`'s parallel children share their parent flow's scope, so
   no single monitor covers all their accesses (review findings, PR follow-up).
+- Updated: 2026-12-25 — `StructuredReduceJob`'s children have captures of their own now.
+  `CurrentGets`/`CurrentGetsIndex` stay under rule 2, for the reads that a computation does in parallel.
 - Deciders: MemoizR maintainers
 
 ## Context
@@ -78,13 +80,13 @@ We adopt the following rules for `volatile` in this codebase:
      `volatile bool` because it is written by `Pause`/`Resume` from arbitrary threads and read in
      `Update` with no lock.
    - Also applies to: `ReactionScope.CurrentGets` / `CurrentGetsIndex`. These were briefly
-     demoted to rule 1 on the claim that the `ContextLock` serializes them, but that claim is
-     false for `StructuredReduceJob`: its parallel children do **not** `ForceNewScope` (only
-     `StructuredResultsJob`'s do), so they share their parent flow's scope, and the per-flow
-     ContextLock grants all of them *recursively and concurrently*. Writes then go through
-     `CheckDependenciesTheSame` under `Context.Lock` while the job's accumulator reads under the
-     job's own `Lock` — two different monitors, no happens-before edge. `volatile` supplies the
-     missing release/acquire pairing; writes stay whole-array swaps (rule 3).
+     demoted to rule 1 on the claim that the `ContextLock` serializes them, but it does not: what a
+     computation reads in parallel shares the scope of its flow, and the per-flow ContextLock
+     grants all of it *recursively and concurrently*. A read adds to them under `Context.Lock`,
+     while a structured job collects them, and a reduction hands them on, under its own `Lock`, and
+     an evaluation swaps them under none — no common monitor, no happens-before edge.
+     `volatile` supplies the missing release/acquire pairing; writes stay whole-array swaps
+     (rule 3).
 
 3. **`volatile` is never used as a substitute for atomicity.** Compound read-modify-write
    operations (e.g. `CurrentGets = [.. CurrentGets, x]`, incrementing `CurrentGetsIndex`,

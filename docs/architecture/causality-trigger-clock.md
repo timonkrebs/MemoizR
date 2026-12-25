@@ -143,10 +143,10 @@ leaf monitor, per the lock-order rules in concurrency.md §9).
 
 The registry is keyed by the **evaluating node**, not by flow or scope, because:
 
-- structured-concurrency children read on their own flows/scopes (`ConcurrentMap` even forces
-  fresh scopes per child) but evaluate *on behalf of* the owning node — their
-  `CurrentReaction`. Keying by node collects one evaluation's reads into one bucket without
-  touching the job machinery. (The one deliberately untracked case, the reaction builder's
+- structured-concurrency children read on their own flows/scopes (`ConcurrentMap` and
+  `ConcurrentMapReduce` even force fresh scopes per child) but evaluate *on behalf of* the owning
+  node — their `CurrentReaction`. Keying by node collects one evaluation's reads into one bucket
+  without touching the job machinery. (The one deliberately untracked case, the reaction builder's
   parallel dependency evaluations on isolated scopes, records its observed pair into the
   reaction's bucket explicitly — see `ReactionBuilder.EvaluateOnOwnScopeAsync`);
 - nested evaluations are naturally disjoint — while an inner memo recomputes, its own

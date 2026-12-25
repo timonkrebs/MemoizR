@@ -7,12 +7,12 @@ public class ReactionScope
 {
     // CurrentReaction is read on the lock-free Get fast path (e.g. MemoizR.Get), so it stays
     // volatile for that read's visibility. CurrentGets/CurrentGetsIndex are volatile because no
-    // single monitor covers all their accesses: writes go through CheckDependenciesTheSame under
-    // Context.Lock, but StructuredReduceJob's parallel children (which share their parent flow's
-    // scope -- only StructuredResultsJob forces per-child scopes) read them under the job's own
-    // Lock, and the per-flow-reentrant ContextLock grants all those children concurrently, so it
-    // serializes none of this. volatile supplies the missing release/acquire pairing (ADR 0001
-    // rule 2); writes are whole-array swaps, so the reference publish is atomic.
+    // single monitor covers all their accesses: a read adds to them under Context.Lock, but a
+    // structured job collects them, and a reduction hands them on, under its own Lock and an
+    // evaluation swaps them under none, and what a computation reads in parallel shares its scope:
+    // the per-flow-reentrant ContextLock grants all of that concurrently, so it serializes none of
+    // this. volatile supplies the missing release/acquire pairing (ADR 0001 rule 2); writes are
+    // whole-array swaps, so the reference publish is atomic.
     internal volatile IMemoHandlR? CurrentReaction = null;
     internal volatile IMemoHandlR[] CurrentGets = [];
     internal volatile int CurrentGetsIndex;

@@ -182,9 +182,8 @@ Every shared field must be safe under exactly **one** publication discipline (AD
 1. **One consistent monitor** — all reads and writes under the same lock (`locksHeld`,
    `Context`'s scope dictionary, `CacheStateCell` transitions under `gate`).
 2. **`volatile`** — for fields read on paths no single monitor covers (the fast path, and
-   `CurrentGets`/`CurrentGetsIndex`, which are written under `Context.Lock` but read under the
-   job `Lock` by `StructuredReduceJob`'s parallel children — two different monitors, no
-   happens-before edge without `volatile`).
+   `CurrentGets`/`CurrentGetsIndex`, which are used under `Context.Lock`, under the `Lock` of a
+   structured job or under none — no common monitor, no happens-before edge without `volatile`).
 3. **A coarser happens-before barrier** — the fork/join (`await Task.WhenAll`) for job results;
    whole-array swaps + per-flow serialization for `Sources`/`Observers`.
 
@@ -679,17 +678,21 @@ sequenceDiagram
     U->>U: dispose resource group (finally)
 ```
 
-The two jobs differ in one crucial way:
+Every child runs on a scope of its own (`ForceNewScope()`), so each has a capture of its own. On a
+shared one, a memo that one child is computing would take what the others read meanwhile for its own
+sources (`ConcurrentMapReduce_KeepsWhatAChildReads_WhileAnotherOneComputesAMemo`). The two jobs differ
+in the lock:
 
 | | `StructuredResultsJob` (ConcurrentMap) | `StructuredReduceJob` (ConcurrentMapReduce) |
 |---|---|---|
-| child scope | `ForceNewScope()` per child — isolated capture | **shares the parent flow's scope** |
+| `ContextLock` of a child | its own | **that of the parent flow** |
 | result | `ConcurrentDictionary.TryAdd` (index-keyed, order preserved) | folded under the job `Lock` |
-| consequence | children's `ContextLock` acquisitions are independent | children acquire the *parent's* ContextLock **reentrantly and concurrently** (same scope key flowed into every cold task) — the lock serializes nothing between them |
+| consequence | children's `ContextLock` acquisitions are independent | children acquire the *parent's* ContextLock **reentrantly and concurrently** — the lock serializes nothing between them, but a `Set` in a child throws (§8), if the signal belongs to the same context |
 
-That last cell is why `CurrentGets`/`CurrentGetsIndex` are `volatile` (§3, discipline 2): the
-ReduceJob's parallel children write capture state under `Context.Lock` and read it under the job
-`Lock` — two different monitors. The exception/cancellation rule: any child fault cancels the
+What a child has started but not awaited stays on the scope of that child. So everything it reads, even
+after the run, still subscribes the map or the reduction, which costs needless runs.
+
+The exception/cancellation rule: any child fault cancels the
 whole resource group, the join is still awaited, and the faults are rethrown **aggregated**
 (`AggregateException`), never half-observed.
 

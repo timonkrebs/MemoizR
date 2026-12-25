@@ -127,6 +127,11 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   - A memo or reaction that had caught a fault kept its fallback if the source recovered to the value
     it had before, or to `default(T)` if it never had one, because that is no change.
   - After such a mark or a fault, `ConcurrentRace` did not pass the next invalidation on.
+- The children of a `ConcurrentMapReduce` lost dependencies if they read memos. While one of them was
+  computing a memo, what the others read counted as a source of that memo. The reduction then kept an
+  outdated value, and memos could depend on each other in a circle. Every child now has a capture of
+  its own, like the children of a `ConcurrentMap`. (Other reads that one computation does in parallel,
+  with `Task.WhenAll` or in the branches of a `ConcurrentRace`, can still get mixed up like that.)
 - Debounced reaction updates no longer capture the scheduling thread's SynchronizationContext for their continuation, so creating a reaction (or setting a signal) on a UI thread no longer evaluates the dependency graph on that thread (#13)
 
 ## [0.1.0] - 2023-10-06

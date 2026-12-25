@@ -43,8 +43,8 @@ have is the `Sendable` half. The unchecked surface is the **user boundary**:
    consumer on every flow shares the same instance, and nothing stops one flow from mutating it
    while another reads it — including readers on the lock-free `Get` fast path.
 2. **Computation closures capturing shared mutable state.** Different nodes' functions evaluate
-   concurrently on different flows (and `StructuredReduceJob` runs sibling functions in parallel
-   on one shared scope), so captured mutable locals/fields race.
+   concurrently on different flows (and the structured jobs run sibling functions in parallel),
+   so captured mutable locals/fields race.
 3. **Protocol-violating callers of internal mutators.** The documented contracts ("must only be
    called inside a ContextLock-serialized evaluation") were prose, enforced by review only.
 
