@@ -9,11 +9,10 @@ namespace MemoizR;
 // previously three hand-kept copies that had to be edited in lockstep for every hardening, the
 // same reason the recompute protocol itself lives in MemoBase.
 //
-// Restore is called from the evaluation's finally, deliberately NOT via using/Dispose: the code
-// between the computation and the method's end (value comparison, diamond marking, the trailing
-// commit) must run with the previous state already restored -- a user Equals that performed a
-// tracked read would otherwise capture into this node's dead window -- and the catch paths must
-// still observe the failed run's CurrentGets before the restore.
+// Restore is called from the evaluation's finally, deliberately NOT via using/Dispose: the diamond
+// marking and the trailing commit run with the previous state already restored, and the catch paths
+// must still observe the failed run's CurrentGets before the restore. (MemoBase compares the values
+// before it, with the capture switched off: what a user Equals reads is no source of the node.)
 internal readonly struct CaptureFrame
 {
     private readonly Context context;

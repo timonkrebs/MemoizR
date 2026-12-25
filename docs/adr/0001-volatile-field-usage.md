@@ -132,14 +132,18 @@ reproduced deterministically (`Memo_StaleDuringRecompute_IsNotClobbered`) and on
   `CacheCheck` whose suppressed `Stale` left no trace would commit `Clean` over a pending dirty
   parent, and because the cascade also stops at already-dirty nodes, nothing would ever re-dirty
   it (reproduced deterministically in `Memo_SuppressedStaleDuringParentCheck_IsNotClobbered`).
-  When the state did not escalate, propagation to observers is still skipped — they were notified
-  when the node first reached that state — which is safe only because of the re-notify rule below.
+  Propagation to observers is skipped once they were notified since the node's value was last asked
+  for (and since a run last failed), which is safe only because of the re-notify rule below. (The
+  criterion used to be the node's own state. That stranded the observers of a node which a parent had
+  marked silently or a fault had left dirty, see `docs/architecture/concurrency.md` §6.3.)
 - An **evaluation** snapshots the generation before it commits: `UpdateIfNecessary` snapshots it up
-  front via `Generation` (covering the parent-check phase), and `Update` re-snapshots via
-  `BeginEvaluation` (which also marks `Evaluating`) so a `Stale` during the recompute itself is
-  caught. It only commits `CacheClean` if the snapshotted generation is unchanged
+  front via `BeginPull` (a reaction via `Generation`), covering the parent-check phase, and `Update`
+  re-snapshots via `BeginEvaluation` (which also marks `Evaluating`) so a `Stale` during the
+  recompute itself is caught. It only commits `CacheClean` if the snapshotted generation is unchanged
   (`TryCommitClean`). If a `Stale` bumped it meanwhile, the commit is dropped and the node stays
-  dirty for the next `Get` / the debounced reaction update to recompute.
+  dirty for the next `Get` / the debounced reaction update to recompute. (A value that a parent
+  replaced during the evaluation keeps the node dirty as well, see `docs/architecture/concurrency.md`
+  §6.5.)
 - A **refused commit re-notifies the observers**
   (`SignalHandlR.CommitCleanOrRenotifyAsync`): when the final commit of an evaluation loses to a
   concurrent invalidation, an observer may have committed `Clean` against this node's
@@ -157,8 +161,9 @@ reproduced deterministically (`Memo_StaleDuringRecompute_IsNotClobbered`) and on
 
 This is node-local and changes no locking, so it cannot deadlock the structured-concurrency
 fork/join. The cell and the commit/notify protocol live once on `SignalHandlR` and are used by
-`MemoizR`, `ConcurrentMap`, `ConcurrentMapReduce`, and `ReactionBase`. `ConcurrentRace` is
-exempt: it recomputes on every `Get`, so a clobbered `Clean` never yields a stale read.
+`MemoizR`, `ConcurrentMap`, `ConcurrentMapReduce`, and `ReactionBase`. `ConcurrentRace` never
+commits: it recomputes on every `Get`, so a clobbered `Clean` never yields a stale read. It uses the
+cell only to keep whether its observers were notified.
 
 Reactions add one more layer: their updates (the debounced update, `Resume()`, and
 `IMemoizR.UpdateIfNecessary`) are also serialized per node by the inherited `mutex`, because two

@@ -51,3 +51,30 @@ internal sealed class RecomputeGate
         }
     }
 }
+
+// Registered as a node's FIRST observer, it keeps a cascade from reaching the later ones until
+// the test lets it continue. A slow or wide sibling subgraph has the same effect.
+internal sealed class CascadeGate : IMemoizR
+{
+    private readonly RecomputeGate gate = new();
+
+    // Holds back the diamond marks of the node in the same way (MarkObserversDirty).
+    public RecomputeGate? Marks { get; init; }
+
+    public int Cascades { get; private set; }
+    public Task Reached => gate.ReadDone;
+    public void Arm() => gate.Arm();
+    public void Proceed() => gate.Proceed();
+
+    Task IMemoizR.Stale(CacheState state)
+    {
+        Cascades++;
+        return gate.PauseIfArmedAsync();
+    }
+    Task IMemoizR.UpdateIfNecessary() => Task.CompletedTask;
+    CacheState IMemoizR.State { get => CacheState.CacheClean; set => Marks?.PauseIfArmedAsync().Wait(); }
+    IMemoHandlR[] IMemoHandlR.Sources { get; set; } = [];
+    WeakReference<IMemoizR>[] IMemoHandlR.Observers { get; set; } = [];
+    void IMemoHandlR.AddObserver(IMemoizR observer) { }
+    void IMemoHandlR.RemoveObserver(IMemoizR observer) { }
+}

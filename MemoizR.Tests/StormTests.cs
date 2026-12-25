@@ -53,8 +53,7 @@ public class ActorEngineStormTests
         Assert.Equal(writes * 2 + 1, await m2.Get());
     }
 
-    // The late-wiring guard's regression test (the lock engine FAILS this very scenario --
-    // quarantined as RegressionTests.LockEngine_UnprimedChainUnderStorm_StrandsStale_KnownIssue):
+    // The late-wiring guard's regression test (see LockEngineStormTests for the lock engine):
     // the chain is deliberately NOT primed, so the observer links wire mid-storm, after the
     // sources are already dirty -- the window where cascade suppression silences a late-wired
     // observer permanently. The read-evidence pairs ((source, generation) captured in the turn

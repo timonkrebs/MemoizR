@@ -10,21 +10,8 @@ Coyote can only control scheduling once the assemblies under test have been **re
 **detect whether the assemblies were rewritten and skip themselves when they were not** — so a
 plain `dotnet test` is always green, and the systematic check only runs when meaningful.
 
-## 0. Bootstrap the Coyote feed (once per clone)
-
-The `Microsoft.Coyote*` packages are not consumed from nuget.org: they come from the
-[timonkrebs/coyote](https://github.com/timonkrebs/coyote) fork, which is upgraded to
-.NET 10 and models `System.Threading.Lock` (the synchronization primitive MemoizR's core
-uses — the nuget.org release can neither rewrite net10.0 assemblies nor control `Lock`).
-`nuget.config` maps `Microsoft.Coyote*` to a gitignored local feed (`packages/coyote`)
-that is packed from source at a pinned commit:
-
-```bash
-bash eng/build-coyote-packages.sh
-```
-
-Until this has run once, any `dotnet restore`/`build`/`test` fails to resolve the Coyote
-packages. CI runs the same script as its first step (see `.github/workflows/dotnet.yml`).
+MemoizR needs Coyote 1.8.0 or later: earlier releases can neither rewrite net10.0 assemblies nor
+control `System.Threading.Lock`, the synchronization primitive MemoizR's core uses.
 
 ## Regular test run (no Coyote)
 
@@ -39,11 +26,12 @@ The whole suite runs against normal assemblies; the systematic tests skip themse
 ### 1. Install the Coyote CLI (once)
 
 ```bash
-dotnet tool install --global Microsoft.Coyote.CLI --version 1.8.0-net10.2
+dotnet tool install --global Microsoft.Coyote.CLI --version 1.8.0 --framework net10.0
 ```
 
-Run this from the repository root: the version comes from the local feed bootstrapped in
-step 0 (the package source mapping routes it there), and the CLI targets .NET 10.
+The version has to match the `Microsoft.Coyote.*` packages in `Directory.Packages.props`, and the
+framework has to match the tests. Without `--framework` the tool runs on the newest installed SDK,
+and on .NET 11 it refuses to rewrite net10.0 assemblies.
 
 ### 2. Build
 
@@ -51,19 +39,15 @@ step 0 (the package source mapping routes it there), and the CLI targets .NET 10
 dotnet build
 ```
 
-### 3. Rewrite the assemblies (in dependency order)
-
-Build output follows the centralized artifacts layout (`UseArtifactsOutput`):
+### 3. Rewrite the assemblies
 
 ```bash
-cd artifacts/bin/MemoizR.Tests/debug/
-coyote rewrite MemoizR.StructuredAsyncLock.dll
-coyote rewrite MemoizR.dll
-coyote rewrite MemoizR.Reactive.dll
-coyote rewrite MemoizR.StructuredConcurrency.dll
-coyote rewrite MemoizR.Tests.dll
-cd -
+coyote rewrite MemoizR.Tests/rewrite.coyote.json
 ```
+
+The file lists every assembly that takes part, Nito.AsyncEx included. They have to be rewritten in
+one run: one by one, their signatures no longer match. If Nito.AsyncEx is left out, Coyote sees
+nothing of its `AsyncLock`: it neither interleaves tasks there nor reports a deadlock.
 
 ### 4. Run only the systematic tests against the rewritten assemblies
 
@@ -72,7 +56,8 @@ dotnet test --no-build --filter "FullyQualifiedName~CoyoteTests"
 ```
 
 The tests detect the rewrite and run the full exploration
-(`WithTestingIterations(100)`); if Coyote finds a bug they throw `Coyote found a bug: ...`.
+(`WithTestingIterations`, 100 or 2,000 schedules); if Coyote finds a bug they throw
+`Coyote found a bug: ...`.
 
 > **Important:** only run the *systematic* tests against rewritten assemblies. The rest of the
 > suite is timing-sensitive and the rewrite's per-operation instrumentation changes timing and

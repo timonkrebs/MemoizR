@@ -22,10 +22,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    # Generous ceiling: packing the Coyote fork from source alone takes 2-9 minutes depending
-    # on the leg (windows is slowest), before restore + build + tests + rewrite + systematic
-    # tests even start. The windows leg reached the 9th minute before the rewrite step, so a
-    # 10-minute ceiling kills healthy runs.
+    # Generous ceiling: a leg takes one to three minutes, this only has to stop a hang.
     timeout-minutes: 20
 
     steps:
@@ -34,13 +31,6 @@ jobs:
       uses: actions/setup-dotnet@v5
       with:
         dotnet-version: 10.0.x
-    - name: Build Coyote fork packages
-      # Packs Microsoft.Coyote from the timonkrebs/coyote fork (pinned commit) into
-      # the local feed that nuget.config maps 'Microsoft.Coyote*' to. The fork adds
-      # .NET 10 support and models System.Threading.Lock, which MemoizR's systematic
-      # tests require; no published feed carries those changes yet.
-      shell: bash
-      run: bash eng/build-coyote-packages.sh
     - name: Restore dependencies
       run: dotnet restore
     - name: Build
@@ -53,22 +43,15 @@ jobs:
       run: dotnet test --no-build --verbosity normal --filter "FullyQualifiedName!~CoyoteTests"
     - name: Install Coyote CLI
       run: |
-        # The CLI comes from the timonkrebs/coyote fork, which can rewrite net10.0
-        # assemblies and control System.Threading.Lock. No --add-source here: NuGet
-        # rejects it when nuget.config declares package source mapping, and the mapping
-        # already routes Microsoft.Coyote* to the local packages/coyote feed.
-        dotnet tool install --global Microsoft.Coyote.CLI --version 1.8.0-net10.2
+        # Keep in step with the Microsoft.Coyote packages in Directory.Packages.props. The tool
+        # comes for several .NET versions and only rewrites assemblies for the one it runs on.
+        # Without --framework it takes the newest SDK on the runner.
+        dotnet tool install --global Microsoft.Coyote.CLI --version 1.8.0 --framework net10.0
         echo "$HOME/.dotnet/tools" >> $GITHUB_PATH
     - name: Coyote Rewrite
-      run: |
-        # Build output follows the artifacts layout (UseArtifactsOutput in
-        # Directory.Build.props). Rewrite in dependency order.
-        cd artifacts/bin/MemoizR.Tests/debug/
-        coyote rewrite MemoizR.StructuredAsyncLock.dll
-        coyote rewrite MemoizR.dll
-        coyote rewrite MemoizR.Reactive.dll
-        coyote rewrite MemoizR.StructuredConcurrency.dll
-        coyote rewrite MemoizR.Tests.dll
+      # One run over all assemblies, Nito.AsyncEx included. Rewritten one by one, their
+      # signatures no longer match. Left out, its AsyncLock hides deadlocks from Coyote.
+      run: coyote rewrite MemoizR.Tests/rewrite.coyote.json
     # Only the systematic concurrency test runs against the rewritten assemblies, where
     # Coyote can fully control scheduling.
     - name: Coyote systematic test
@@ -89,9 +72,6 @@ jobs:
       uses: actions/setup-dotnet@v5
       with:
         dotnet-version: 10.0.x
-    - name: Build Coyote fork packages
-      shell: bash
-      run: bash eng/build-coyote-packages.sh
     - name: Cognitive Complexity gate (S3776 <= 15)
       run: dotnet build -p:MeasureCognitiveComplexity=true -p:WarningsAsErrors=S3776
 

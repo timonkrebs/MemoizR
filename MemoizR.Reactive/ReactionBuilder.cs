@@ -208,7 +208,11 @@ public sealed class ReactionBuilder
                 // class pattern on T would silently miss it and drop the signal's stamp.
                 if (memo is IStampedGetR<T> stamped && memo is SignalHandlR node)
                 {
-                    var (value, evidence) = await stamped.GetWithEvidence();
+                    // A memo's read is recorded for the reaction like a tracked one, or it could
+                    // commit on a value another flow has replaced in the meantime.
+                    var (value, evidence) = await (memo is MemoBase<T> cached
+                        ? cached.ReadWithEvidence(evaluatingReaction)
+                        : stamped.GetWithEvidence());
                     if (evidence.Unverifiable)
                     {
                         context.MarkStampCaptureUnverifiable(evaluatingReaction);

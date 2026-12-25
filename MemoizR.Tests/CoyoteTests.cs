@@ -73,15 +73,9 @@ public class CoyoteTests
             return;
         }
 
-        // Potential-deadlock reporting stays disabled: the Coyote fork in use models
-        // System.Threading.Lock (CacheStateCell's gate), which is now fully scheduler
-        // controlled, but MemoHandlR's mutex is Nito.AsyncEx's AsyncLock, whose async
-        // coordination lives in an unrewritten third-party assembly. With that machinery
-        // uncontrolled, Coyote's periodic heuristic monitor still engages and fires
-        // spuriously under the heavy interleaving of this chain workload (rewriting the
-        // Nito assemblies as well was tried and breaks their semantics). The bug this test
-        // hunts -- a node cached-stale after the race -- is caught by the value assertion
-        // in the iteration, and real hangs still fail the suite via the CI job timeout.
+        // Every assembly is rewritten, Nito.AsyncEx included (rewrite.coyote.json), so Coyote reports a
+        // real deadlock as a bug by itself. Only its periodic monitor stays disabled: it goes by
+        // wall-clock time, so a stalled CI machine would look like a deadlock.
         var configuration = Configuration.Create()
             .WithTestingIterations(100)
             .WithDeadlockTimeout(100)
@@ -130,7 +124,7 @@ public class CoyoteTests
             return;
         }
 
-        // Same uncontrolled Nito.AsyncEx caveat as TestChainLostUpdateWithCoyote.
+        // The periodic monitor is disabled as in TestChainLostUpdateWithCoyote.
         var configuration = Configuration.Create()
             .WithTestingIterations(100)
             .WithDeadlockTimeout(100)
@@ -171,5 +165,75 @@ public class CoyoteTests
         await m.Invalidate();
         var result = await m.Get();
         if (result != 40) throw new Exception($"m.Get() expected 40, but got {result}");
+    }
+
+    // The two ways a write got lost between nodes when another flow recomputed a parent before the
+    // cascade had passed it on (see LostInvalidationTests): the parent's silent mark stopped the
+    // cascade, or an evaluation committed Clean over it. Unlike the scenarios above, these check the
+    // graph as it settled, because one more write can heal a stranded node and hide the loss.
+    [Fact]
+    public void TestCascadeBehindSilentMarkWithCoyote() => ExploreUntilSettled(TestCascadeBehindSilentMarkIteration);
+
+    [Fact]
+    public void TestSilentMarkDuringEvaluationWithCoyote() => ExploreUntilSettled(TestSilentMarkDuringEvaluationIteration);
+
+    private static void ExploreUntilSettled(Func<Task> iteration)
+    {
+        if (!IsCoyoteRewritten(typeof(MemoFactory).Assembly))
+        {
+            return;
+        }
+
+        // The periodic monitor is disabled as in TestChainLostUpdateWithCoyote. Both races need a few
+        // preemptions at exact places. Delay bounding hits the rarer one about once in 300
+        // schedules, the random walk and prioritized scheduling only about once in 2,000.
+        var configuration = Configuration.Create()
+            .WithTestingIterations(2000)
+            .WithDelayBoundingStrategy(false, 3)
+            .WithDeadlockTimeout(100)
+            .WithPotentialDeadlocksReportedAsBugs(false);
+        var engine = TestingEngine.Create(configuration, iteration);
+        engine.Run();
+        if (engine.TestReport.NumOfFoundBugs > 0)
+        {
+            var bug = engine.TestReport.BugReports.First();
+            throw new Exception($"Coyote found a bug: {bug}");
+        }
+    }
+
+    private static async Task TestCascadeBehindSilentMarkIteration()
+    {
+        var f = new MemoFactory();
+        var s = f.CreateSignal(1);
+        var p = f.CreateMemoizR(async () => await s.Get());
+        var c = f.CreateMemoizR(async () => await p.Get());
+        var d = f.CreateMemoizR(async () => await c.Get()); // the mark on c is invisible from here
+        await d.Get();
+
+        await Task.WhenAll(
+            Task.Run(async () => await s.Set(2)),
+            Task.Run(async () => await p.Get()));
+
+        var result = await d.Get();
+        if (result != 2) throw new Exception($"d.Get() expected 2, but got {result}");
+    }
+
+    private static async Task TestSilentMarkDuringEvaluationIteration()
+    {
+        var f = new MemoFactory();
+        var s = f.CreateSignal(1);
+        var t = f.CreateSignal(0);
+        var p = f.CreateMemoizR(async () => await s.Get());
+        var c = f.CreateMemoizR(async () => await p.Get() * 10 + await t.Get());
+        await c.Get();
+        await t.Set(1); // c has to recompute while p is still clean
+
+        await Task.WhenAll(
+            Task.Run(async () => await c.Get()),
+            Task.Run(async () => await s.Set(2)),
+            Task.Run(async () => { await p.Get(); await p.Get(); }));
+
+        var result = await c.Get();
+        if (result != 21) throw new Exception($"c.Get() expected 21, but got {result}");
     }
 }

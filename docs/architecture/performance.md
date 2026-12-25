@@ -95,6 +95,10 @@ The boundedness test runs the sweep explicitly after a real collection for deter
 conservative outcome of a racing invalidation: a spurious extra recompute, never a wrongful
 commit. The lost-update guard's strength is untouched.
 
+Today only reactions and the validation of a tracked clean read use it. A memo's `UpdateIfNecessary`
+is back to the gate (`BeginPull`), because it also has to note that somebody asks for the value
+([§6.3](concurrency.md#63-the-suppressed-stale-hole-and-the-three-part-fix)).
+
 ### 5. De-asynced protocol helpers
 
 `CommitCleanOrRenotifyAsync` and `InvalidateAndPropagateAsync` are now plain `Task`-returning

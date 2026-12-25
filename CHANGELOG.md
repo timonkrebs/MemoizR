@@ -84,6 +84,9 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - `ReactionBuilder`'s public constructor takes `IExecutor?` instead of
   `SynchronizationContext?`. `BuildReaction()` / `AddSynchronizationContext` callers are
   unaffected (the context is wrapped in a `SynchronizationContextExecutor`).
+- Reading a `ConcurrentRace` no longer outdates the memos that hold an earlier result of it. If the
+  results differed (another winner, a new object), two memos over the same race, read in turn,
+  outdated each other and ran the race again on every `Get`. Both are cached now.
 
 ### Fixed
 - A latent permanent-staleness hole in the lock-based engine — surfaced by the actor-engine work
@@ -93,6 +96,33 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   recomputes, so an in-flight Set bumps the generation and the commit is refused) and guarded by
   `LockEngineStormTests.LockEngine_UnprimedChainUnderStorm_NeverStrandsStale`. The actor engine reaches
   the same guarantee via read-evidence pairs.
+- Lost invalidations in the lock-based engine that left memos and reactions on an outdated value
+  after everything had settled, in many cases for good (see docs/architecture/concurrency.md §6.3
+  to §6.5):
+  - A cascade stopped at a node that was already dirty although its observers had not been told. A
+    parent recomputed for somebody else marks a node silently: another flow does that in the middle
+    of a write, and a `ConcurrentMap`, `ConcurrentMapReduce` or `ConcurrentRace` that no longer reads
+    one of its sources gets such marks without any concurrency. A fault leaves a node dirty below
+    observers that settled on the last good value or on a fallback, so a single exception froze
+    everything two levels below it. The cascade now stops only where the observers were notified
+    since the node was last asked for its value.
+  - A run that failed before it had asked one of its sources could not be reached through that source
+    any more, because the source had told it already. The first write after a failed run now goes all
+    the way, and so does one that arrives while the next run is failing, too.
+  - An evaluation committed Clean on a memo value that another flow had replaced while it was
+    running. The node now stays dirty in that case, so the next read recomputes it and a reaction
+    runs again when the write behind the new value reaches it. An evaluation that fails no longer
+    discards a write that arrived in the meantime.
+  - A memo whose run failed forgot everything it had read for the first time. If its very first run
+    failed, a reaction on it did not run again and a memo that had caught the fault kept its fallback,
+    whatever was written later, until somebody else read the memo. It now stays subscribed to what
+    the failed run has read.
+  - A memo that failed on a new value of its source missed that value for good if the next write
+    left the source as it was. After a failed run, every write that reaches a memo now makes it
+    recompute.
+  - A memo or reaction that had caught a fault kept its fallback if the source recovered to the value
+    it had before, or to `default(T)` if it never had one, because that is no change.
+  - After such a mark or a fault, `ConcurrentRace` did not pass the next invalidation on.
 - Debounced reaction updates no longer capture the scheduling thread's SynchronizationContext for their continuation, so creating a reaction (or setting a signal) on a UI thread no longer evaluates the dependency graph on that thread (#13)
 
 ## [0.1.0] - 2023-10-06

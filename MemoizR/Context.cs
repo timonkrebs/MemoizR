@@ -103,6 +103,14 @@ public class Context
     internal int IdRangeEnd { get; }
     private int nextNodeId;
 
+    // A cascade stops at a node that has told its observers already: they ask the node again before
+    // they settle. A run that fails may not get that far, so it starts a new round, in which every
+    // node tells its observers once more. The round is context-wide because the nodes that were not
+    // asked can be any number of levels up, and a race does not even know its sources.
+    private volatile int notificationRound;
+    internal int NotificationRound => notificationRound;
+    internal void StartNotificationRound() => Interlocked.Increment(ref notificationRound);
+
     // The incarnation epoch every causality stamp of this context carries: ids and triggers
     // restart when a process (and so its context) restarts, so a recreated graph reissues
     // (id, trigger) pairs that already escaped over the wire -- the random nonzero epoch is
@@ -258,7 +266,7 @@ public class Context
                 return false;
             }
 
-            pair = source.ValueAndEvidence;
+            pair = source.ReadFor(scope.CurrentReaction);
             RecordReadEvidence(scope, source.Id, pair.Evidence, branch);
             return true;
         }

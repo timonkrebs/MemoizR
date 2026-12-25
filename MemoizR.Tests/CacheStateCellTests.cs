@@ -23,8 +23,8 @@ public class CacheStateCellTests
     [Fact]
     public void Invalidate_Suppressed_StillBumpsGeneration()
     {
-        // The rule that closes the suppressed-Stale lost update: a node already at least this
-        // dirty reports "no change" (so the cascade can stop) but the generation must bump so an
+        // The rule that closes the suppressed-Stale lost update: a node that is already this dirty
+        // and has told its observers lets the cascade stop, but the generation must bump so an
         // in-flight evaluation cannot commit Clean over the invalidation it never observed.
         var cell = new CacheStateCell(CacheState.CacheClean);
         cell.Invalidate(CacheState.CacheDirty);
@@ -168,5 +168,179 @@ public class CacheStateCellTests
         Assert.True(cell.TryCommitClean(freshToken));
         Assert.Equal(freshToken, cell.LastCleanCommitToken);
         Assert.True(cell.LastCleanCommitToken >= threshold); // now it would
+    }
+
+    [Fact]
+    public void Invalidate_AfterASilentMark_NotifiesTheObservers()
+    {
+        // A parent's mark dirties us without telling our observers, so being this dirty already
+        // must not stop the cascade. It stops from the second invalidation on. That they were told
+        // before the last commit does not count, they have settled since.
+        var cell = new CacheStateCell(CacheState.CacheClean);
+        cell.Invalidate(CacheState.CacheDirty);
+        Assert.True(cell.TryCommitClean(cell.BeginEvaluation()));
+        cell.InvalidateFromParent(CacheState.CacheDirty);
+
+        Assert.True(cell.Invalidate(CacheState.CacheCheck));
+        Assert.Equal(CacheState.CacheDirty, cell.State);
+        Assert.False(cell.Invalidate(CacheState.CacheCheck));
+    }
+
+    [Fact]
+    public void Invalidate_AfterAPullThatLeftUsDirty_NotifiesTheObservers()
+    {
+        // Below a faulted parent the pull ends without a commit, while the observer that pulled
+        // commits Clean on the last good value.
+        var cell = new CacheStateCell(CacheState.CacheClean);
+        cell.Invalidate(CacheState.CacheCheck);
+        cell.BeginPull();
+
+        Assert.True(cell.Invalidate(CacheState.CacheCheck));
+        Assert.False(cell.Invalidate(CacheState.CacheCheck));
+    }
+
+    [Fact]
+    public void Invalidate_InANewRound_NotifiesTheObserversOnceMore()
+    {
+        // An observer whose run failed may have settled without asking us.
+        var cell = new CacheStateCell(CacheState.CacheClean);
+        Assert.True(cell.Invalidate(CacheState.CacheDirty, round: 1));
+        Assert.False(cell.Invalidate(CacheState.CacheDirty, round: 1));
+        Assert.True(cell.Invalidate(CacheState.CacheDirty, round: 2));
+        Assert.False(cell.Invalidate(CacheState.CacheDirty, round: 2));
+    }
+
+    [Fact]
+    public void Invalidate_AfterAFailedEvaluation_CallsForARecompute()
+    {
+        // The parent scan would compare with what the failed evaluation has read.
+        var cell = new CacheStateCell(CacheState.CacheClean);
+        cell.Fail(cell.BeginEvaluation(), CacheState.CacheCheck);
+        Assert.True(cell.TryCommitClean(cell.BeginPull())); // back to the last good value
+        Assert.Equal(CacheState.CacheClean, cell.State);
+        cell.Invalidate(CacheState.CacheCheck);
+        Assert.Equal(CacheState.CacheDirty, cell.State);
+
+        Assert.True(cell.TryCommitClean(cell.BeginEvaluation()));
+        cell.Invalidate(CacheState.CacheCheck);
+        Assert.Equal(CacheState.CacheCheck, cell.State);
+    }
+
+    [Fact]
+    public void RecordFault_IsOutdatedByTheNextValueOfTheSource_UntilTheNextEvaluation()
+    {
+        var source = new MemoFactory().CreateSignal(1);
+        var cell = new CacheStateCell(CacheState.CacheClean);
+        cell.RecordFault(source); // nobody is evaluating
+        source.PublishValueWithCapturedStamps(source.Value, changed: false);
+        Assert.False(cell.IsFaultOutdated);
+
+        var token = cell.BeginEvaluation();
+        cell.RecordFault(source);
+        Assert.False(cell.IsFaultOutdated);
+
+        source.PublishValueWithCapturedStamps(source.Value, changed: false);
+        Assert.True(cell.IsFaultOutdated);
+        cell.InvalidateFromParent(CacheState.CacheDirty);
+        Assert.True(cell.TryCommitClean(token));
+        Assert.Equal(CacheState.CacheDirty, cell.State);
+        Assert.True(cell.IsFaultOutdated);
+
+        cell.BeginEvaluation();
+        Assert.False(cell.IsFaultOutdated);
+    }
+
+    [Fact]
+    public void TryCommitClean_OverAReplacedRead_CountsButStaysDirty()
+    {
+        var source = new MemoFactory().CreateSignal(1);
+        var cell = new CacheStateCell(CacheState.CacheClean);
+
+        // The mark only announced the value the evaluation went on to read.
+        var token = cell.BeginEvaluation();
+        ChangeAndMark(source, cell);
+        cell.RecordRead(source, source.ValueChanges);
+        Assert.True(cell.TryCommitClean(token));
+        Assert.Equal(CacheState.CacheClean, cell.State);
+
+        // The value was replaced after it had been read. The evaluation is over for everyone who
+        // waits for it, and the cascade behind the new value has to get through to the observers.
+        cell.Invalidate(CacheState.CacheDirty);
+        token = cell.BeginEvaluation();
+        cell.RecordRead(source, source.ValueChanges);
+        ChangeAndMark(source, cell);
+        Assert.True(cell.TryCommitClean(token));
+        Assert.Equal(CacheState.CacheDirty, cell.State);
+        Assert.Equal(token, cell.LastCleanCommitToken);
+        Assert.True(cell.Invalidate(CacheState.CacheCheck));
+
+        // The next evaluation starts over. If the parent has published its next value but not yet
+        // marked us when it commits, the mark is what makes it dirty.
+        token = cell.BeginEvaluation();
+        cell.RecordRead(source, source.ValueChanges);
+        source.PublishValueWithCapturedStamps(source.Value + 1, changed: true);
+        Assert.True(cell.TryCommitClean(token));
+        Assert.Equal(CacheState.CacheClean, cell.State);
+    }
+
+    [Fact]
+    public void TryCommitClean_WithoutAnEvaluation_KeepsAMark()
+    {
+        // The CacheCheck path resolved every parent as unchanged, then one of them changed.
+        var cell = new CacheStateCell(CacheState.CacheClean);
+        cell.Invalidate(CacheState.CacheCheck);
+        AssertKeepsAMark(cell.BeginPull());
+
+        // An evaluation that is over does not answer for later marks with its reads.
+        var token = cell.BeginEvaluation();
+        Assert.True(cell.TryCommitClean(token));
+        AssertKeepsAMark(token);
+        cell.Fail(cell.BeginEvaluation(), CacheState.CacheCheck);
+        AssertKeepsAMark(cell.BeginPull());
+        cell.BeginEvaluation();
+        cell.Force(CacheState.CacheCheck);
+        AssertKeepsAMark(cell.BeginPull());
+
+        void AssertKeepsAMark(int committing)
+        {
+            cell.InvalidateFromParent(CacheState.CacheDirty);
+            Assert.True(cell.TryCommitClean(committing));
+            Assert.Equal(CacheState.CacheDirty, cell.State);
+        }
+    }
+
+    [Fact]
+    public void Fail_MovesToTheGivenState_UnlessTheInputsAreOutdated()
+    {
+        var source = new MemoFactory().CreateSignal(1);
+        var cell = new CacheStateCell(CacheState.CacheClean);
+
+        // The mark only announced the value it failed on. Nobody can commit against it any more.
+        var token = cell.BeginEvaluation();
+        ChangeAndMark(source, cell);
+        cell.RecordRead(source, source.ValueChanges);
+        cell.Fail(token, CacheState.CacheCheck);
+        Assert.Equal(CacheState.CacheCheck, cell.State);
+        Assert.False(cell.TryCommitClean(token));
+
+        // An invalidation landed while the evaluation was failing.
+        token = cell.BeginEvaluation();
+        cell.Invalidate(CacheState.CacheCheck);
+        cell.Fail(token, CacheState.CacheCheck);
+        Assert.Equal(CacheState.CacheDirty, cell.State);
+
+        // A parent replaced the value it failed on.
+        token = cell.BeginEvaluation();
+        cell.RecordRead(source, source.ValueChanges);
+        ChangeAndMark(source, cell);
+        cell.Fail(token, CacheState.CacheCheck);
+        Assert.Equal(CacheState.CacheDirty, cell.State);
+    }
+
+    // What a parent does when it recomputes to a different value.
+    private static void ChangeAndMark(Signal<int> parent, CacheStateCell cell)
+    {
+        parent.PublishValueWithCapturedStamps(parent.Value + 1, changed: true);
+        cell.InvalidateFromParent(CacheState.CacheDirty);
     }
 }
