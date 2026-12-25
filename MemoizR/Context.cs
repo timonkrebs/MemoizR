@@ -29,7 +29,8 @@ public class Context
     * ConcurrentDictionary so the hot read paths resolve scopes lock-free; Lock guards only the
     * dependency-capture mutation (CheckDependenciesTheSame) and the evaluation refcount. */
     private readonly System.Collections.Concurrent.ConcurrentDictionary<double, WeakReference<ReactionScope>> AsyncReactionScopes = new();
-    private int scopeRegistrationsSinceLastPrune;
+    private int registrationsUntilSweep;
+    private bool hasBeenLarge;
 
     // Whether the current async flow has a pinned scope. An UNPINNED flow's scope would be
     // freshly minted, so its CurrentReaction is null by construction -- which lets the Get fast
@@ -441,13 +442,21 @@ public class Context
         // the registrations since the last sweep rival the table size: pruning a LARGE table on
         // every mint is O(table) per registration (quadratic under sustained traffic), while the
         // rivalry condition keeps it O(1) amortized. Concurrent double-sweeps are harmless.
-        var registrations = Interlocked.Increment(ref scopeRegistrationsSinceLastPrune);
-        var count = AsyncReactionScopes.Count;
-        if (count <= 64 || registrations >= count / 2)
+        // A dictionary never shrinks: one that has been large stays expensive to walk and to count (Count
+        // takes all of its locks), however little is left in it. From then on at least 64 registrations lie
+        // between two sweeps, and none of them counts.
+        if (Interlocked.Decrement(ref registrationsUntilSweep) > 0)
         {
-            Interlocked.Exchange(ref scopeRegistrationsSinceLastPrune, 0);
-            PruneDeadScopes();
+            return;
         }
+
+        var count = AsyncReactionScopes.Count;
+        if (count > 64)
+        {
+            hasBeenLarge = true;
+        }
+        registrationsUntilSweep = hasBeenLarge ? Math.Max(64, count / 2) : 1;
+        PruneDeadScopes();
     }
 
     // Test hook: the number of registered scope entries (live or dead), for asserting that

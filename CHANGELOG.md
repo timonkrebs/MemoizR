@@ -87,6 +87,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - Reading a `ConcurrentRace` no longer outdates the memos that hold an earlier result of it. If the
   results differed (another winner, a new object), two memos over the same race, read in turn,
   outdated each other and ran the race again on every `Get`. Both are cached now.
+- Flows that share a factory get in each other's way less. Every `Get` that has to compute registers its
+  flow with the context, and used to count all registered flows on that occasion, which takes every lock
+  of the table. Four flows, each of which writes and reads a chain of ten memos of its own, now need
+  about half the time.
 
 ### Fixed
 - A latent permanent-staleness hole in the lock-based engine — surfaced by the actor-engine work

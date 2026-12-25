@@ -77,7 +77,9 @@ scope — a last-write-wins overwrite would hand them different `ContextLock`s.
 
 Scopes are held weakly, but the dictionary *entries* must still be removed. Instead of sweeping
 on every registration, the sweep now fires only when the registrations since the last sweep
-rival the table size — O(1) amortized per mint, table bounded by ~2× the live-flow count.
+rival the table size — O(1) amortized per mint, table bounded by ~2× the live-flow count. In between
+nobody counts the entries either: `Count` takes every lock of the dictionary, and one that has been
+large keeps them for good.
 
 Note the sweep's contract (this trips people up in tests): `PruneDeadScopes` removes entries
 whose scope the GC **has actually collected** — it is a dead-entry sweep, not an eviction
