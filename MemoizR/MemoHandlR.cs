@@ -103,15 +103,32 @@ public abstract class SignalHandlR : IMemoHandlR
     {
         lock (Lock)
         {
+            var hasDied = false;
             foreach (var existing in Observers)
             {
-                if (existing.TryGetTarget(out var o) && ReferenceEquals(o, observer))
+                if (!existing.TryGetTarget(out var o))
+                {
+                    hasDied = true;
+                }
+                else if (ReferenceEquals(o, observer))
                 {
                     return;
                 }
             }
+            if (hasDied)
+            {
+                SweepObservers();
+            }
             Observers = [.. Observers, new(observer)];
         }
+    }
+
+    // A node that has simply been dropped unsubscribes from nothing, and every write would go on walking
+    // over it. Must be called under Lock.
+    private void SweepObservers()
+    {
+        System.Diagnostics.Debug.Assert(Lock.IsHeldByCurrentThread);
+        Observers = [.. Observers.Where(x => x.TryGetTarget(out _))];
     }
 
     void IMemoHandlR.RemoveObserver(IMemoizR observer) => RemoveObserver(observer);
@@ -229,8 +246,8 @@ public abstract class SignalHandlR : IMemoHandlR
     {
         AssertRewiringIsolated();
         var self = (IMemoizR)this;
-        // Resolve the scope once: every Context.ReactionScope access takes the context-wide lock
-        // plus a dictionary probe, and this method reads it many times per recompute.
+        // Resolve the scope once: every Context.ReactionScope access probes the scope registry, and
+        // this method reads it many times per recompute.
         var scope = Context.ReactionScope;
 
         IMemoHandlR[] newSources;
@@ -303,29 +320,37 @@ public abstract class SignalHandlR : IMemoHandlR
     // Escalate this node's dirtiness (a Stale) and propagate CacheCheck to our observers, unless
     // they were already notified since our value was last asked for. The generation is bumped in
     // either case (see CacheStateCell.Invalidate); an observer that commits Clean inside the race
-    // window is re-notified by CommitCleanOrRenotifyAsync instead.
+    // window is re-notified by CommitCleanOrRenotify instead.
     // EXCEPT when a write-wavefront observer is active (ADR 0007): a pruned cascade would hide
-    // the tagged write from the downstream reactions' registrations, so it always propagates
-    // (see WavefrontFlow).
-    // Non-async on purpose: the suppressed case is the common one under write storms and should
-    // not pay for an async state machine.
-    internal Task InvalidateAndPropagateAsync(CacheState state)
+    // the tagged write from the downstream reactions' registrations, so it passes us the first time
+    // in any case (see WavefrontFlow). Hence no short-circuit: it has to know that it was here.
+    internal void InvalidateAndPropagate(CacheState state, Cascade cascade, CacheState forObservers = CacheState.CacheCheck)
     {
-        if (!stateCell.Invalidate(state, Context.NotificationRound) && !WavefrontFlow.IsActive)
+        if (stateCell.Invalidate(state, Context.NotificationRound) | cascade.HasToPass(this))
         {
-            return Task.CompletedTask;
+            PropagateStaleToObservers(forObservers, cascade);
         }
-
-        return PropagateStaleToObserversAsync();
     }
 
-    internal async Task PropagateStaleToObserversAsync(CacheState state = CacheState.CacheCheck)
+    internal void PropagateStaleToObservers(CacheState state, Cascade cascade)
     {
+        var hasDied = false;
         foreach (var observer in Observers)
         {
             if (observer.TryGetTarget(out var o))
             {
-                await o.Stale(state);
+                o.Stale(state, cascade);
+            }
+            else
+            {
+                hasDied = true;
+            }
+        }
+        if (hasDied)
+        {
+            lock (Lock)
+            {
+                SweepObservers();
             }
         }
     }
@@ -334,22 +359,20 @@ public abstract class SignalHandlR : IMemoHandlR
     // invalidation landed mid-evaluation, this node stays dirty for its next Get/update -- but an
     // observer may have committed Clean against our pre-invalidation value in the same window
     // (the invalidation cascade stops at nodes that already passed one on, so it can have missed
-    // the observer entirely), so re-notify the observers; for a reaction observer this also
-    // re-schedules its debounced update. Without this, a node whose commit lost the race could
+    // the observer entirely), so re-notify the observers; a reaction then asks for another debounced
+    // update, unless one is waiting already. Without this, a node whose commit lost the race could
     // leave a descendant cached-stale with nothing ever re-dirtying it.
     // Non-async, with a lock-free pre-check: if the state is already Clean, either this very
     // token's early commit succeeded (every invalidation escalates the state away from Clean, so
     // Clean here implies an unchanged generation) or a newer evaluation committed -- in both
     // cases there is nothing to do (whichever commit won already notified the stabilization
     // listeners), and the common recompute path skips the gate entirely.
-    internal Task CommitCleanOrRenotifyAsync(int token)
+    internal void CommitCleanOrRenotify(int token)
     {
-        if (stateCell.State == CacheState.CacheClean || TryCommitCleanAndNotify(token))
+        if (stateCell.State != CacheState.CacheClean && !TryCommitCleanAndNotify(token))
         {
-            return Task.CompletedTask;
+            Context.Mark(cascade => PropagateStaleToObservers(CacheState.CacheCheck, cascade));
         }
-
-        return PropagateStaleToObserversAsync();
     }
 
     // Begin an evaluation (see CacheStateCell.BeginEvaluation). After a failed one this one is likely
@@ -485,6 +508,26 @@ public abstract class MemoHandlR<T> : SignalHandlR
     internal void SetValueUnstamped(T value)
     {
         valueBox = new ValueBox(value, StampEvidence.UnverifiableEvidence);
+    }
+
+    // The write of a signal is one step (see Context.Mark). The bumped trigger is published atomically
+    // with the value: the stamp rides in the same box swap, so readers can never pair them
+    // inconsistently. A stamps-disabled context builds no stamp at all. The caller starts the reactions
+    // once it has left its own lock: their timers come from the user's TimeProvider.
+    private protected Action? WriteAndMark(T value, long trigger)
+    {
+        return Context.MarkOnly(cascade =>
+        {
+            if (Context.StampsEnabled)
+            {
+                SetValueAndStamp(value, CausalityStamp.ForSignal(Id, trigger, Context.Epoch));
+            }
+            else
+            {
+                SetValueUnstamped(value);
+            }
+            PropagateStaleToObservers(CacheState.CacheDirty, cascade);
+        });
     }
 
     // Publish a computed value together with the evidence captured during the evaluation that

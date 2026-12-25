@@ -29,10 +29,10 @@ public sealed class Signal<T> : MemoHandlR<T>, IStampedGetR<T?>
         var scope = Context.ReactionScope;
         try
         {
-            // There can be multiple threads updating the CacheState at the same time but no reads should be possible while in the process.
             using (await scope.ContextLock.ExclusiveLockAsync())
             {
-                // only updating the value should be locked
+                Action? startReactions;
+                // Not Context.Lock, because Equals is user code.
                 lock (Lock)
                 {
                     // The equality check lives under the SAME monitor as the trigger bump:
@@ -50,20 +50,9 @@ public sealed class Signal<T> : MemoHandlR<T>, IStampedGetR<T?>
                         return;
                     }
 
-                    // Publish the bumped trigger atomically with the value: the stamp rides in
-                    // the same box swap, so readers can never pair them inconsistently. A
-                    // stamps-disabled context builds no stamp at all.
-                    if (Context.StampsEnabled)
-                    {
-                        SetValueAndStamp(value, CausalityStamp.ForSignal(Id, ++trigger, Context.Epoch));
-                    }
-                    else
-                    {
-                        SetValueUnstamped(value);
-                    }
+                    startReactions = WriteAndMark(value, ++trigger);
                 }
-
-                await PropagateStaleToObserversAsync(CacheState.CacheDirty);
+                startReactions?.Invoke();
             }
         }
         finally

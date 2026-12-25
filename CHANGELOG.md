@@ -87,6 +87,18 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - Reading a `ConcurrentRace` no longer outdates the memos that hold an earlier result of it. If the
   results differed (another winner, a new object), two memos over the same race, read in turn,
   outdated each other and ran the race again on every `Get`. Both are cached now.
+- Further writes no longer extend the debounce of a reaction (`ReactionBuilder.AddDebounceTime`). As
+  long as they kept coming, a reaction on a signal did not run at all, nor did one with a memo in
+  between if they were part of a transition or an action. Now every reaction runs about once per
+  debounce time. This has three consequences:
+  - `IsPending` of a reaction goes off after such a run, unless another write has come during it. So do
+    `IsPending` and `Pending` of a transition that is still open. (`IsPending` of an action stays on
+    until the action is over.)
+  - What one transition or action writes can show up bit by bit: if it takes longer than the debounce,
+    or if an earlier write has opened the debounce. So let an action write the confirmed value at the
+    very end: its patches stay until then, and both would be visible.
+  - The run sees the `AsyncLocal` values (`CultureInfo.CurrentCulture`, `Activity.Current`, the current
+    user) of the write that has opened the debounce, no longer those of the last one.
 - Flows that share a factory get in each other's way less. Every `Get` that has to compute registers its
   flow with the context, and used to count all registered flows on that occasion, which takes every lock
   of the table. Four flows, each of which writes and reads a chain of ten memos of its own, now need
@@ -104,7 +116,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   after everything had settled, in many cases for good (see docs/architecture/concurrency.md §6.3
   to §6.5):
   - A cascade stopped at a node that was already dirty although its observers had not been told. A
-    parent recomputed for somebody else marks a node silently: another flow does that in the middle
+    parent recomputed for somebody else marks a node silently: another flow could do that in the middle
     of a write, and a `ConcurrentMap`, `ConcurrentMapReduce` or `ConcurrentRace` that no longer reads
     one of its sources gets such marks without any concurrency. A fault leaves a node dirty below
     observers that settled on the last good value or on a fallback, so a single exception froze
@@ -114,9 +126,9 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
     any more, because the source had told it already. The first write after a failed run now goes all
     the way, and so does one that arrives while the next run is failing, too.
   - An evaluation committed Clean on a memo value that another flow had replaced while it was
-    running. The node now stays dirty in that case, so the next read recomputes it and a reaction
-    runs again when the write behind the new value reaches it. An evaluation that fails no longer
-    discards a write that arrived in the meantime.
+    running. The node now stays dirty in that case, so the next read recomputes it, and the write
+    behind the new value makes a reaction run again. An evaluation that fails no longer discards a
+    write that arrived in the meantime.
   - A memo whose run failed forgot everything it had read for the first time. If its very first run
     failed, a reaction on it did not run again and a memo that had caught the fault kept its fallback,
     whatever was written later, until somebody else read the memo. It now stays subscribed to what
@@ -127,11 +139,30 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   - A memo or reaction that had caught a fault kept its fallback if the source recovered to the value
     it had before, or to `default(T)` if it never had one, because that is no change.
   - After such a mark or a fault, `ConcurrentRace` did not pass the next invalidation on.
+- A write to a signal is now one step (see docs/architecture/concurrency.md §5). Other flows could get
+  in while it was still marking the graph:
+  - Whoever had awaited a `Set` could still read the value from before it, if the write of another flow
+    had just come through the same memo.
+  - A reaction without a debounce, or with a short one, could start too early and show one half of the
+    write.
+  - `Transition.Settled` could complete before a reaction had shown the write, if a memo that the
+    reaction depends on changed its sources in the meantime.
+
+  A plain `Get` outside of a computation still takes no lock, and `CreateReaction` reads several
+  dependencies like that, too. While a write is marking the graph, a memo can return its old value
+  right after the signal has returned the new one. (Such a reaction then runs once more.)
+
+  The price is that writes to different signals of a factory no longer run in parallel.
+- A write inside a transition or an action went through the graph once per path, which takes twice as
+  long with every further level of diamonds. If reads in parallel had left a circle in the graph, it
+  ended in a stack overflow. It now passes a node once, rarely twice.
 - The children of a `ConcurrentMapReduce` lost dependencies if they read memos. While one of them was
   computing a memo, what the others read counted as a source of that memo. The reduction then kept an
   outdated value, and memos could depend on each other in a circle. Every child now has a capture of
   its own, like the children of a `ConcurrentMap`. (Other reads that one computation does in parallel,
   with `Task.WhenAll` or in the branches of a `ConcurrentRace`, can still get mixed up like that.)
+- Memos that had been dropped stayed among the observers of their sources. If a memo creates others
+  whenever it runs, that list grew with every run, and every write walked over all of it.
 - The body of an action can read and write in parallel. Of two reads, one could need the memo that the
   other was computing; both then hung for good, and so did everybody else who read these memos. If a
   reaction had started the action, a write threw as long as another read or write of the body was still
@@ -140,6 +171,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   by `Cancel()` or because another map had failed. `Transition.Settled` completed although the
   reaction was still showing the old value. It now faults, unless a memo in between still serves its
   last good value.
+- A reaction missed a write if its clock (`AddTimeProvider`) refused the timer of the debounce, and all of
+  them if the debounce was too long for a timer (over 49 days). It now runs without the debounce.
 - Debounced reaction updates no longer capture the scheduling thread's SynchronizationContext for their continuation, so creating a reaction (or setting a signal) on a UI thread no longer evaluates the dependency graph on that thread (#13)
 
 ## [0.1.0] - 2023-10-06

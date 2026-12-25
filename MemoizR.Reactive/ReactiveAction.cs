@@ -63,8 +63,8 @@ public sealed class ReactiveAction<TPayload>
             finally
             {
                 // Success and failure alike drop this run's patches: on success the confirmed
-                // source value carries the truth (the debounce coalesces the hand-off for
-                // reactions), on failure the removal IS the rollback -- structural, so it can
+                // source value carries the truth (the debounce nearly always coalesces the hand-off
+                // for reactions), on failure the removal IS the rollback -- structural, so it can
                 // never clobber a concurrent action's projection. Sealing the transition last
                 // makes Settled mean "the UI reflects the final outcome, patches gone".
                 await ctx.DropPatchesAsync().ConfigureAwait(false);

@@ -98,6 +98,37 @@ public class GraphRewiringTests
         GC.KeepAlive(live);
     }
 
+    // A memo that has simply been dropped unsubscribes from nothing. Whoever walks the observers next, a
+    // write or a new observer, has to clean up, or they would grow with every memo ever created.
+    [RetryTheory(3, 200)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CollectedMemoObservers_AreRemoved(bool byAWrite)
+    {
+        var f = new MemoFactory();
+        var v = f.CreateSignal(1);
+        var live = f.CreateMemoizR(async () => await v.Get() * 2);
+        foreach (var _ in Enumerable.Range(0, 100))
+        {
+            await CreateAndDropMemo(f, v);
+        }
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        if (byAWrite)
+        {
+            await v.Set(2);
+        }
+        else
+        {
+            await live.Get();
+        }
+
+        Assert.InRange(v.Observers.Length, 0, 10);
+        GC.KeepAlive(live);
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static async Task CreateAndDropMemo(MemoFactory f, Signal<int> v)
     {

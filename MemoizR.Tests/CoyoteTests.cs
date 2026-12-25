@@ -168,14 +168,20 @@ public class CoyoteTests
     }
 
     // The two ways a write got lost between nodes when another flow recomputed a parent before the
-    // cascade had passed it on (see LostInvalidationTests): the parent's silent mark stopped the
-    // cascade, or an evaluation committed Clean over it. Unlike the scenarios above, these check the
+    // cascade had passed it on: the parent's silent mark stopped the cascade, or an evaluation committed
+    // Clean over it. A write is one step now (Context.Mark), so these fail only if that is broken, too;
+    // LostInvalidationTests checks the cells without it. Unlike the scenarios above, these look at the
     // graph as it settled, because one more write can heal a stranded node and hide the loss.
     [Fact]
     public void TestCascadeBehindSilentMarkWithCoyote() => ExploreUntilSettled(TestCascadeBehindSilentMarkIteration);
 
     [Fact]
     public void TestSilentMarkDuringEvaluationWithCoyote() => ExploreUntilSettled(TestSilentMarkDuringEvaluationIteration);
+
+    // Two writes that meet in the same memos (see AtomicWriteTests): the one that comes second must not
+    // return while the first is still on its way to whoever reads them.
+    [Fact]
+    public void TestOwnWriteIsVisibleWithCoyote() => ExploreUntilSettled(TestOwnWriteIsVisibleIteration);
 
     private static void ExploreUntilSettled(Func<Task> iteration)
     {
@@ -184,8 +190,8 @@ public class CoyoteTests
             return;
         }
 
-        // The periodic monitor is disabled as in TestChainLostUpdateWithCoyote. Both races need a few
-        // preemptions at exact places. Delay bounding hits the rarer one about once in 300
+        // The periodic monitor is disabled as in TestChainLostUpdateWithCoyote. The races need a few
+        // preemptions at exact places. Delay bounding hits the rarest one about once in 300
         // schedules, the random walk and prioritized scheduling only about once in 2,000.
         var configuration = Configuration.Create()
             .WithTestingIterations(2000)
@@ -235,5 +241,27 @@ public class CoyoteTests
 
         var result = await c.Get();
         if (result != 21) throw new Exception($"c.Get() expected 21, but got {result}");
+    }
+
+    private static async Task TestOwnWriteIsVisibleIteration()
+    {
+        var f = new MemoFactory();
+        var s = f.CreateSignal(0);
+        var t = f.CreateSignal(0);
+        var both = f.CreateMemoizR(async () => await s.Get() * 10 + await t.Get());
+        var c = f.CreateMemoizR(async () => await both.Get());
+        await c.Get();
+
+        await Task.WhenAll(
+            Task.Run(async () => await s.Set(1)),
+            Task.Run(async () =>
+            {
+                await t.Set(1);
+                var own = await c.Get();
+                if (own % 10 != 1) throw new Exception($"c.Get() expected to show the own write, but got {own}");
+            }));
+
+        var result = await c.Get();
+        if (result != 11) throw new Exception($"c.Get() expected 11, but got {result}");
     }
 }

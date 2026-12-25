@@ -860,8 +860,8 @@ public class ReactiveTests
         GC.KeepAlive(r2);
     }
 
-    // The node mutex must serialize a reaction's updates: two debounced updates inherit
-    // *different* flows' ContextLocks (which therefore order nothing between them), and the
+    // The node mutex must serialize a reaction's updates: two debounced updates hold the
+    // ContextLocks of scopes of their own (which therefore order nothing between them), and the
     // generation guard protects only the State commit, not Execute's side effects. Overlapping
     // Executes would let a stale run apply its effects after a newer one finished.
     [Fact(Timeout = 20000)]

@@ -26,8 +26,8 @@ public class Context
 
     /** current capture context for identifying sources (other memoizR elements)
     * - active while evaluating a memoizR function body
-    * ConcurrentDictionary so the hot read paths resolve scopes lock-free; Lock guards only the
-    * dependency-capture mutation (CheckDependenciesTheSame) and the evaluation refcount. */
+    * ConcurrentDictionary so the hot read paths resolve scopes lock-free; Lock guards the capture of
+    * dependencies and stamps, the evaluation refcount and a whole write (Mark). */
     private readonly System.Collections.Concurrent.ConcurrentDictionary<double, WeakReference<ReactionScope>> AsyncReactionScopes = new();
     private int registrationsUntilSweep;
     private bool hasBeenLarge;
@@ -55,8 +55,8 @@ public class Context
     }
 
     // Lock-free resolve-or-resurrect for a pinned key. The resurrection must be atomic: several
-    // tasks can share one flow key concurrently (debounced reaction updates inherit the
-    // triggering Set's flow), and two of them racing a dead entry must agree on ONE fresh scope
+    // tasks can share one flow key concurrently (whatever a computation starts inherits its
+    // key, and can outlive it), and two of them racing a dead entry must agree on ONE fresh scope
     // -- a last-write-wins overwrite would hand them different ContextLocks.
     private ReactionScope GetScopeForKey(double key)
     {
@@ -111,6 +111,23 @@ public class Context
     private volatile int notificationRound;
     internal int NotificationRound => notificationRound;
     internal void StartNotificationRound() => Interlocked.Increment(ref notificationRound);
+
+    // A write is one step. A tracked read gets the old value, and its reader is marked afterwards, or it
+    // gets the new one in a graph that has been marked already. A computation gets its new links under
+    // the same lock and before it gives up an old one, so a graph that is rewired meanwhile cannot lead
+    // the write past anybody. And the next write can rely on a node that has notified its observers.
+    internal void Mark(Action<Cascade> mark) => MarkOnly(mark)?.Invoke();
+
+    // Returns what starts the reactions, for a caller that has to leave a lock of its own first.
+    internal Action? MarkOnly(Action<Cascade> mark)
+    {
+        var cascade = new Cascade();
+        lock (Lock)
+        {
+            mark(cascade);
+        }
+        return cascade.StartReactions;
+    }
 
     // The incarnation epoch every causality stamp of this context carries: ids and triggers
     // restart when a process (and so its context) restarts, so a recreated graph reissues

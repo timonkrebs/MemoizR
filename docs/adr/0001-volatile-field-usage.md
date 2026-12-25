@@ -147,12 +147,12 @@ reproduced deterministically (`Memo_StaleDuringRecompute_IsNotClobbered`) and on
   replaced during the evaluation keeps the node dirty as well, see `docs/architecture/concurrency.md`
   §6.5.)
 - A **refused commit re-notifies the observers**
-  (`SignalHandlR.CommitCleanOrRenotifyAsync`): when the final commit of an evaluation loses to a
+  (`SignalHandlR.CommitCleanOrRenotify`): when the final commit of an evaluation loses to a
   concurrent invalidation, an observer may have committed `Clean` against this node's
   pre-invalidation value inside the same window (its own cascade notification can have been
   suppressed at an already-dirty ancestor). Re-propagating `Stale(CacheCheck)` to observers
-  closes that descendant-level window; for a reaction observer it also re-schedules the
-  debounced update. This only runs on actual commit failures, so it terminates and adds no work
+  closes that descendant-level window; a reaction observer then asks for another debounced update,
+  unless one is waiting. This only runs on actual commit failures, so it terminates and adds no work
   to the uncontended path.
 - The **diamond down-link** (a parent marking an observer dirty after it recomputed, via the
   `IMemoizR.State` setter → `InvalidateFromParent`) escalates the state **without** bumping the
@@ -169,7 +169,7 @@ cell only to keep whether its observers were notified.
 
 Reactions add one more layer: their updates (the debounced update, `Resume()`, and
 `IMemoizR.UpdateIfNecessary`) are also serialized per node by the inherited `mutex`, because two
-debounced updates inherit *different* flows' ContextLocks and the generation guard protects only
+debounced updates hold the ContextLocks of scopes of their own and the generation guard protects only
 the `State` commit, not the ordering of `Execute`'s side effects — without the mutex, a stale
 in-flight `Execute` could apply its effects after a newer update finished and committed `Clean`.
 

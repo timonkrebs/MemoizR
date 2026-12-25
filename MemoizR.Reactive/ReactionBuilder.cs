@@ -34,6 +34,12 @@ public sealed class ReactionBuilder
         return this;
     }
 
+    /// <summary>
+    /// How long a reaction waits after a write before it runs, so that one run covers all the writes
+    /// until then (1 ms by default). Further writes do not extend the wait: as long as they keep
+    /// coming, the reaction runs about once per <paramref name="debounceTime"/>. The run sees the
+    /// <see cref="AsyncLocal{T}"/> values of the first of these writes.
+    /// </summary>
     public ReactionBuilder AddDebounceTime(TimeSpan debounceTime)
     {
         this.debounceTime = debounceTime;

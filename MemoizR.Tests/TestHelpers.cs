@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+
 namespace MemoizR.Tests;
 
 internal static class TestHelpers
@@ -52,11 +54,29 @@ internal sealed class RecomputeGate
     }
 }
 
-// Registered as a node's FIRST observer, it keeps a cascade from reaching the later ones until
-// the test lets it continue. A slow or wide sibling subgraph has the same effect.
+// The system clock, which first calls the test whenever a reaction asks for the timer of its debounce.
+internal sealed class HookedTimeProvider : TimeProvider
+{
+    public Action? OnCreateTimer { get; set; }
+
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+    {
+        OnCreateTimer?.Invoke();
+        return base.CreateTimer(callback, state, dueTime, period);
+    }
+}
+
+// Registered as an observer, it stops a write when it gets there: the observers before it are marked,
+// the later ones are not. A slow or wide sibling subgraph has the same effect.
 internal sealed class CascadeGate : IMemoizR
 {
+    // Nodes hold their observers weakly, and a test that waits for a gate is held by nothing but that
+    // gate. A collection could take both before the write gets here, and the test would never go on.
+    private static readonly ConcurrentBag<CascadeGate> All = [];
+
     private readonly RecomputeGate gate = new();
+
+    public CascadeGate() => All.Add(this);
 
     // Holds back the diamond marks of the node in the same way (MarkObserversDirty).
     public RecomputeGate? Marks { get; init; }
@@ -66,10 +86,10 @@ internal sealed class CascadeGate : IMemoizR
     public void Arm() => gate.Arm();
     public void Proceed() => gate.Proceed();
 
-    Task IMemoizR.Stale(CacheState state)
+    void IMemoizR.Stale(CacheState state, Cascade cascade)
     {
         Cascades++;
-        return gate.PauseIfArmedAsync();
+        gate.PauseIfArmedAsync().Wait();
     }
     Task IMemoizR.UpdateIfNecessary() => Task.CompletedTask;
     CacheState IMemoizR.State { get => CacheState.CacheClean; set => Marks?.PauseIfArmedAsync().Wait(); }

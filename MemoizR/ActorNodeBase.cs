@@ -213,7 +213,7 @@ public abstract class ActorNodeBase
     // The diamond down-link: a parent that recomputed to a changed value marks its observers
     // dirty WITHOUT bumping their generation -- during the observer's own evaluation (it is
     // reading that very parent) the mark must be absorbed, not treated as a concurrent
-    // invalidation (concurrency.md §6.4).
+    // invalidation (concurrency.md §6.5).
     internal void MarkDirtyFromParent()
     {
         AssertOnActor();

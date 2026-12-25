@@ -3,10 +3,12 @@
 Implementation notes for [issue #39](https://github.com/timonkrebs/MemoizR/issues/39): a
 space-efficient causality mechanism, inspired by
 [Interval Tree Clocks](https://gsd.di.uminho.pt/members/cbm/ps/itc2008.pdf), that prepares
-MemoizR for glitch-free synchronization of **distributed** graphs. Within one process the
-locking layers already guarantee glitch-freedom (see
-[concurrency.md](concurrency.md)); stamps make that property *checkable* where locks cannot
-reach — across process boundaries, in dynamically changing graphs.
+MemoizR for glitch-free synchronization of **distributed** graphs. Within one process, an
+evaluation that overlaps a write can combine both versions, but the write has marked it, so it runs
+again, and its evidence is unverifiable until then (see
+[concurrency.md §5](concurrency.md#5-the-write-path-set-and-the-invalidation-cascade)). Stamps make
+consistency *checkable* where locks cannot reach — across process boundaries, in dynamically
+changing graphs.
 
 A runnable two-peer bridge built on this — the stale/pull protocol, the glitch barrier,
 late-delivery dropping and reset detection — lives in
@@ -138,8 +140,8 @@ below follows from choosing the safe direction:
 ## 3. How capture works
 
 A node's evaluation opens a **capture bucket** in the `Context`
-(`BeginStampCapture` / `RecordSourceStamp` / `TakeStampCapture`, all under `Context.Lock` — a
-leaf monitor, per the lock-order rules in concurrency.md §9).
+(`BeginStampCapture` / `RecordSourceStamp` / `TakeStampCapture`, all under `Context.Lock`, see the
+lock order in concurrency.md §9).
 
 The registry is keyed by the **evaluating node**, not by flow or scope, because:
 
@@ -194,8 +196,8 @@ reads — and the node stays dirty, so the next `Get` replaces both.
 
 ## 5. What is deliberately left to the sync layer
 
-- **Enforcement**: no local code path *acts* on an inconsistency — locally, the locks already
-  prevent glitches; the stamps maintain and expose the evidence. Reacting to a failed
+- **Enforcement**: no local code path *acts* on an inconsistency — locally, the write itself has
+  marked whatever overlaps it; the stamps maintain and expose the evidence. Reacting to a failed
   consistency check (re-pull, defer, resubscribe) is distributed-protocol behavior.
 - **Cross-peer id management**: the core primitive exists — `MemoFactory(contextKey,
   idRangeStart, idRangeEnd)` pins a context to a node-id slice, so peers carve the shared

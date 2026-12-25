@@ -78,18 +78,19 @@ Choose by answering, in order:
 
 - `AsyncAsymmetricLock.Lock` — the async lock's own counters (`locksHeld`, `upgradedLocksHeld`,
   `lockScope`).
-- `Context.Lock` — the `AsyncReactionScopes` dictionary, scope creation, and
-  `CheckDependenciesTheSame`.
+- `Context.Lock` — the capture of dependencies and stamps, the count of running evaluations, and a
+  whole write: publishing the value and marking everything that depends on it (`Context.Mark`). Never
+  taken while holding the one of another context.
 - `SignalHandlR.Lock` — the `IMemoHandlR.Observers`/`Sources` *interface* setters, which exist to
   guard array swaps made by parallel structured-concurrency children. (Note this lock is not the
   sole guard of those fields — see "Publishing shared state".) `Signal.Lock` /
   `EagerRelativeSignal.Lock` — the cached `Value` write.
 - `CacheStateCell` (the `gate`) — a memo's `State`/generation transitions (the lost-update guard,
   ADR 0001/follow-up).
-- `MemoFactory.Lock`; `StructuredResultsJob`/`StructuredReduceJob.Lock` (accumulating sources
-  across concurrent child tasks); `StructuredResourceGroup`'s `mutex`.
-- `ReactionBase` uses `lock (this)` to make the `Stale` state change and debounce-token swap
-  atomic.
+- `MemoFactory.Lock`; `OwnedStructuredJob.Lock` (accumulating sources across concurrent child
+  tasks); `StructuredResourceGroup`'s `mutex`.
+- `ReactionBase.staleLock` — makes the `Stale` state change and the look for an update that is still
+  waiting one step.
 
 **`Nito.AsyncEx.AsyncLock` (`mutex`)** — serialize a single node's / job's work that spans awaits,
 plain mutual exclusion:
@@ -97,10 +98,9 @@ plain mutual exclusion:
 - `SignalHandlR.mutex` (inherited by every node — the memos, `ConcurrentMap`,
   `ConcurrentMapReduce`, `ConcurrentRace`, and `ReactionBase`) — ensures only one evaluation of a
   given node runs at a time, held across the awaited recompute. For reactions this is what orders
-  `Resume()` against concurrently scheduled debounced updates: those inherit *different* flows'
-  ContextLocks, and the generation guard protects only the `State` commit, not the ordering of
+  `Resume()` against concurrently scheduled debounced updates: those hold the ContextLocks of scopes
+  of their own, and the generation guard protects only the `State` commit, not the ordering of
   `Execute`'s side effects.
-- `StructuredJobBase.mutex`.
 
 **`AsyncAsymmetricLock` (`ContextLock`)** — serialize evaluation of the reactive graph, held across
 the whole awaited evaluation:
@@ -123,7 +123,7 @@ exactly one, applied to every access:
 
 1. **One consistent lock.** Every read and write takes the same monitor. The release/acquire
    fences publish the writes; no `volatile` is needed (ADR 0001). This is the common case
-   (`locksHeld`, `Context`'s dictionary, `CacheStateCell`'s state under its `gate`).
+   (`locksHeld`, `CacheStateCell`'s state under its `gate`).
 
 2. **`volatile` / `Volatile.Read` for an intentional lock-free read.** Used only on the deliberate
    `Get()` fast path: `State`, `CurrentReaction`, the `ValueBox` reference (ADR 0001).
@@ -137,7 +137,7 @@ exactly one, applied to every access:
      while `StructuredResultsJob`'s `result` is a `ConcurrentDictionary` written with `TryAdd`
      (the collection's own internal synchronization — discipline (1) applied by the collection).
      Both jobs accumulate `allSources` and rewire observer links under the shared
-     `StructuredJobBase.Lock` (`AccumulateSourcesAndObservers`). Note the *inputs* to that
+     `OwnedStructuredJob.Lock` (`AccumulateSourcesAndObservers`). Note the *inputs* to that
      accumulation, `ReactionScope.CurrentGets`/`CurrentGetsIndex`, are written under
      `Context.Lock` — a different monitor — which is why those two fields are `volatile`
      (discipline (2); see ADR 0001 rule 2).

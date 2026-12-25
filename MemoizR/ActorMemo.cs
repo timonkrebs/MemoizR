@@ -244,7 +244,7 @@ public sealed class ActorMemo<T> : ActorValueNode<T>
 
         // An invalidation landed mid-scan. Observers may have committed Clean against our
         // pre-invalidation value in that window, so re-notify them (the
-        // CommitCleanOrRenotifyAsync rule); the node stays non-clean for the next Get. The
+        // CommitCleanOrRenotify rule); the node stays non-clean for the next Get. The
         // caller's pair is recorded BEFORE the bump: it consumed a value this node refuses to
         // confirm, so its own commit must see the mismatch and park itself.
         frame?.Captured.Add((this, Generation));

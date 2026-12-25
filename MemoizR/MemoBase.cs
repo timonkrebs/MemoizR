@@ -223,7 +223,7 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
         // By now, we're clean -- unless a Stale invalidated us along the way, in which case leave
         // the node dirty so the next Get recomputes instead of caching a stale value (and
         // re-notify observers that may have committed Clean against our pre-invalidation value).
-        await CommitCleanOrRenotifyAsync(token);
+        CommitCleanOrRenotify(token);
     }
 
     // Whether any evaluation ever committed a value. Only touched under the node mutex.
@@ -317,7 +317,7 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
         // update until a signal changes -- unless a Stale invalidated us mid-evaluation, in which
         // case the commit is dropped, the node stays dirty for the next Get, and observers that
         // raced us to Clean are re-notified.
-        await CommitCleanOrRenotifyAsync(token);
+        CommitCleanOrRenotify(token);
     }
 
     private void ReplaceFailedReads(IMemoHandlR[] reads)
@@ -353,7 +353,7 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
                 // Self to Dirty (must recompute), observers to CacheCheck (they re-run only if
                 // the recompute changes the value) -- the same shape as a parent-driven Stale,
                 // including the always-bumped generation that refuses in-flight commits.
-                await InvalidateAndPropagateAsync(CacheState.CacheDirty);
+                Context.Mark(cascade => InvalidateAndPropagate(CacheState.CacheDirty, cascade));
             }
         }
         finally
@@ -369,8 +369,8 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
         return Context.UpdateUnderLockAsync(mutex, UpdateIfNecessary);
     }
 
-    Task IMemoizR.Stale(CacheState state)
+    void IMemoizR.Stale(CacheState state, Cascade cascade)
     {
-        return InvalidateAndPropagateAsync(state);
+        InvalidateAndPropagate(state, cascade);
     }
 }

@@ -1,59 +1,15 @@
 using MemoizR.Reactive;
 using MemoizR.StructuredConcurrency;
+using Microsoft.Extensions.Time.Testing;
 
 namespace MemoizR.Tests;
 
 // What these tests guard against is a node that stays Clean over an outdated value once everything has
-// settled, until a later write happens to reach it -- or forever. Many of them rely on an
-// invalidation cascade not being atomic: after a Set reached p and before it reached p's observer c,
-// another flow can already recompute p and mark c dirty through the diamond down-link -- silently,
-// because the mark neither bumps c's generation nor tells c's observers. They hold the cascade in
-// exactly that window. The others need no such window: a fault is enough, or a map that no longer
-// reads one of its sources.
+// settled, until a later write happens to reach it -- or forever. A fault is enough for that, or a map
+// that no longer reads one of its sources. (AtomicWriteTests has what can get in the way of a write
+// that is still marking the graph.)
 public class LostInvalidationTests
 {
-    // s -> p, with a gate between p and every observer p gets later.
-    private static (Signal<int> S, MemoizR<int> P, CascadeGate Gate) GatedSource(MemoFactory f, Func<int, int>? compute = null)
-    {
-        var s = f.CreateSignal(1);
-        var p = f.CreateMemoizR(async () => compute == null ? await s.Get() : compute(await s.Get()));
-        var gate = new CascadeGate();
-        p.AddObserver(gate);
-        return (s, p, gate);
-    }
-
-    // Writes s, lets another flow recompute p while the cascade is held in front of p's other
-    // observers, runs whileHeld, and lets the write complete.
-    private static async Task WriteWithPRecomputedMidCascade(Signal<int> s, MemoizR<int> p, CascadeGate gate, int value, Func<Task>? whileHeld = null)
-    {
-        gate.Arm();
-        var write = Task.Run(() => s.Set(value));
-        await gate.Reached;
-        Assert.Equal(value, await Task.Run(() => p.Get()));
-        if (whileHeld != null)
-        {
-            await whileHeld();
-        }
-        gate.Proceed();
-        await write;
-    }
-
-    [Fact(Timeout = 10000)]
-    public async Task Memo_BelowANodeMarkedByItsParent_FollowsThisWriteAndLaterOnes()
-    {
-        var f = new MemoFactory();
-        var (s, p, gate) = GatedSource(f);
-        var c = f.CreateMemoizR(async () => await p.Get());
-        var d = f.CreateMemoizR(async () => await c.Get());
-        Assert.Equal(1, await d.Get());
-
-        await WriteWithPRecomputedMidCascade(s, p, gate, 2);
-        Assert.Equal(2, await d.Get());
-
-        await s.Set(3);
-        Assert.Equal(3, await d.Get());
-    }
-
     // Only a memo unsubscribes from what it no longer reads. The others get p's mark once p is
     // recomputed for somebody else.
     [Theory(Timeout = 10000)]
@@ -72,42 +28,6 @@ public class LostInvalidationTests
         await s.Set(2);
         Assert.Equal(2, await d.Get());
         Assert.Equal(2, await p.Get());
-
-        await s.Set(3);
-        Assert.Equal(3, await d.Get());
-    }
-
-    [Fact(Timeout = 10000)]
-    public async Task Reaction_BelowANodeMarkedByItsParent_FollowsThisWriteAndLaterOnes()
-    {
-        var f = new MemoFactory();
-        var (s, p, gate) = GatedSource(f);
-        var c = f.CreateMemoizR(async () => await p.Get());
-        var last = -1;
-        var r = f.CreateReaction(c, v => Volatile.Write(ref last, v));
-        await TestHelpers.WaitForConvergenceAsync(() => Volatile.Read(ref last) == 1);
-
-        await WriteWithPRecomputedMidCascade(s, p, gate, 2);
-        await TestHelpers.WaitForConvergenceAsync(() => Volatile.Read(ref last) == 2, 1000);
-        Assert.Equal(2, Volatile.Read(ref last));
-
-        await s.Set(3);
-        await TestHelpers.WaitForConvergenceAsync(() => Volatile.Read(ref last) == 3, 1000);
-        Assert.Equal(3, Volatile.Read(ref last));
-        GC.KeepAlive(r);
-    }
-
-    [Fact(Timeout = 10000)]
-    public async Task Memo_BelowARaceMarkedByItsParent_FollowsThisWriteAndLaterOnes()
-    {
-        var f = new MemoFactory();
-        var (s, p, gate) = GatedSource(f);
-        var race = f.CreateConcurrentRace<int, int>(() => p.Get(), async (_, v) => { await Task.Yield(); return v; });
-        var d = f.CreateMemoizR(async () => await race.Get());
-        Assert.Equal(1, await d.Get());
-
-        await WriteWithPRecomputedMidCascade(s, p, gate, 2);
-        Assert.Equal(2, await d.Get());
 
         await s.Set(3);
         Assert.Equal(3, await d.Get());
@@ -188,15 +108,20 @@ public class LostInvalidationTests
         var p = f.CreateMemoizR(async () => await s.Get());
         var c = f.CreateMemoizR(async () => FailOnTwo(await p.Get()));
         var last = -2;
-        var r = f.BuildReaction().CreateAdvancedReaction(async () => Volatile.Write(ref last, await t.Get() + await OrMinusOne(c.Get)));
+        var timeProvider = new FakeTimeProvider();
+        var r = f.BuildReaction()
+            .AddTimeProvider(timeProvider)
+            .CreateAdvancedReaction(async () => Volatile.Write(ref last, await t.Get() + await OrMinusOne(c.Get)));
         await TestHelpers.WaitForConvergenceAsync(() => Volatile.Read(ref last) != -2 && !r.IsPendingSnapshot);
 
         await s.Set(2);
         await t.Set(10);
+        timeProvider.Advance(TimeSpan.FromSeconds(1)); // not before, or a second run would get c's last good value
         await TestHelpers.WaitForConvergenceAsync(() => Volatile.Read(ref last) == 9 && !r.IsPendingSnapshot);
         Assert.Equal(9, Volatile.Read(ref last));
 
         await s.Set(after);
+        timeProvider.Advance(TimeSpan.FromSeconds(1));
         await TestHelpers.WaitForConvergenceAsync(() => Volatile.Read(ref last) == 10 + after, 1000);
         Assert.Equal(10 + after, Volatile.Read(ref last));
         GC.KeepAlive(r);
@@ -830,16 +755,31 @@ public class LostInvalidationTests
         }
     }
 
+    // p gets a new value without a write: somebody has checked the race, and it brings something else now.
+    // The mark that this leaves on whoever has read the old one says nothing about when that was.
+    private static (MemoizR<int> P, Func<Task> ReplaceP) MemoOverARace(MemoFactory f)
+    {
+        var result = 1;
+        var race = f.CreateConcurrentRace<int, int>(() => Task.FromResult(0), (_, _) => Task.FromResult(Volatile.Read(ref result)));
+        var p = f.CreateMemoizR(async () => await race.Get());
+        return (p, async () =>
+        {
+            Volatile.Write(ref result, 2);
+            await ((IMemoizR)race).UpdateIfNecessary();
+            Assert.Equal(2, await p.Get());
+        });
+    }
+
     // A clean parent is read on a path of its own, without p's mutex.
     [Theory(Timeout = 10000)]
-    [InlineData(MemoFactoryOptions.None, false)]
     [InlineData(MemoFactoryOptions.None, true)]
-    [InlineData(MemoFactoryOptions.DisableCausalityStamps, false)]
+    [InlineData(MemoFactoryOptions.None, false)]
     [InlineData(MemoFactoryOptions.DisableCausalityStamps, true)]
+    [InlineData(MemoFactoryOptions.DisableCausalityStamps, false)]
     public async Task Memo_ComputingFromAValueItsParentReplaced_DoesNotKeepTheResult(MemoFactoryOptions options, bool parentIsClean)
     {
         var f = new MemoFactory(options: options);
-        var (s, p, gate) = GatedSource(f);
+        var (p, replaceP) = MemoOverARace(f);
         if (parentIsClean)
         {
             await p.Get();
@@ -855,45 +795,79 @@ public class LostInvalidationTests
         slow.Arm();
         var evaluation = Task.Run(() => c.Get());
         await slow.ReadDone;
-
-        await WriteWithPRecomputedMidCascade(s, p, gate, 2, async () =>
-        {
-            slow.Proceed();
-            Assert.Equal(10, await evaluation); // it overlaps the write, so either value is fine here
-        });
+        await replaceP();
+        slow.Proceed();
+        Assert.Equal(10, await evaluation);
 
         Assert.Equal(20, await c.Get());
     }
 
-    // A fault that the computation caught is an input like any value.
-    [Theory(Timeout = 10000)]
-    [InlineData(MemoFactoryOptions.None)]
-    [InlineData(MemoFactoryOptions.DisableCausalityStamps)]
-    public async Task Memo_ComputingAFallbackForAParentThatRecovered_DoesNotKeepIt(MemoFactoryOptions options)
+    // Recomputed is not replaced. c compares what it has read, because the first value of sign marks it.
+    [Fact(Timeout = 10000)]
+    public async Task Memo_WhoseParentIsRecomputedToAnEqualValue_KeepsTheResult()
     {
-        var f = new MemoFactory(options: options);
-        var (s, p, gate) = GatedSource(f, FailOnTwo);
-        Assert.Equal(1, await p.Get());
-        await s.Set(2);
-
+        var f = new MemoFactory();
+        var (p, replaceP) = MemoOverARace(f);
+        var sign = f.CreateMemoizR(async () => Math.Sign(await p.Get()));
         var slow = new RecomputeGate();
+        var evaluations = 0;
         var c = f.CreateMemoizR(async () =>
         {
-            var v = await OrMinusOne(p.Get);
+            evaluations++;
+            var v = await sign.Get();
             await slow.PauseIfArmedAsync();
             return v;
         });
+
         slow.Arm();
         var evaluation = Task.Run(() => c.Get());
         await slow.ReadDone;
+        await replaceP();
+        Assert.Equal(1, await sign.Get());
+        slow.Proceed();
+        await evaluation;
 
-        await WriteWithPRecomputedMidCascade(s, p, gate, 3, async () =>
+        Assert.Equal(1, await c.Get());
+        Assert.Equal(1, evaluations);
+    }
+
+    // Several dependencies are read on flows of their own, outside the reaction's capture. The reaction
+    // leaves it at what it acted on, but then every write that reaches it has to make it run.
+    [Theory(Timeout = 10000)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Reaction_ActingOnAValueItsParentReplaced_RunsWithTheNextWrite(bool parentIsClean)
+    {
+        var f = new MemoFactory();
+        var (p, replaceP) = MemoOverARace(f);
+        if (parentIsClean)
         {
-            slow.Proceed();
-            Assert.Equal(-1, await evaluation);
-        });
+            await p.Get();
+        }
+        var q = f.CreateMemoizR(() => Task.FromResult(0));
+        var last = -1;
+        using var acting = new ManualResetEventSlim();
+        using var finish = new ManualResetEventSlim();
+        void Act(int v)
+        {
+            Volatile.Write(ref last, v);
+            if (v == 1)
+            {
+                acting.Set();
+                finish.Wait(5000);
+            }
+        }
+        var r = f.CreateReaction(q, p, (_, v) => Act(v));
+        Assert.True(await Task.Run(() => acting.Wait(5000)));
+        await replaceP();
+        finish.Set();
+        await TestHelpers.WaitForConvergenceAsync(() => !r.IsPendingSnapshot);
 
-        Assert.Equal(3, await c.Get());
+        await p.Invalidate(); // which does not change it
+
+        await TestHelpers.WaitForConvergenceAsync(() => Volatile.Read(ref last) == 2, 1000);
+        Assert.Equal(2, Volatile.Read(ref last));
+        GC.KeepAlive(r);
     }
 
     // The failure belongs to s = 2. Keeping the last good value must not also swallow the write
@@ -921,167 +895,5 @@ public class LostInvalidationTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => failing);
 
         Assert.Equal(3, await m.Get());
-    }
-
-    [Fact(Timeout = 10000)]
-    public async Task Memo_FailingOnAValueItsParentReplaced_RecomputesFromTheNewOne()
-    {
-        var f = new MemoFactory();
-        var (s, p, gate) = GatedSource(f);
-        var slow = new RecomputeGate();
-        var c = f.CreateMemoizR(async () =>
-        {
-            var v = await p.Get();
-            await slow.PauseIfArmedAsync();
-            return FailOnTwo(v);
-        });
-        Assert.Equal(1, await c.Get());
-
-        await s.Set(2);
-        slow.Arm();
-        var failing = Task.Run(() => c.Get());
-        await slow.ReadDone;
-        await WriteWithPRecomputedMidCascade(s, p, gate, 3, async () =>
-        {
-            slow.Proceed();
-            await Assert.ThrowsAsync<InvalidOperationException>(() => failing);
-        });
-
-        Assert.Equal(3, await c.Get());
-    }
-
-    // The write arrives while c checks its other source, so the evaluation after that includes it.
-    // That c's observers were told about it must not keep them from hearing of the next one.
-    [Fact(Timeout = 10000)]
-    public async Task Memo_BelowANodeWrittenToDuringItsParentCheck_FollowsTheNextWrite()
-    {
-        var f = new MemoFactory();
-        var (s, p, gate) = GatedSource(f);
-        var t = f.CreateSignal(1);
-        var check = new RecomputeGate();
-        var q = f.CreateMemoizR(async () =>
-        {
-            var v = await t.Get();
-            await check.PauseIfArmedAsync();
-            return v;
-        });
-        var c = f.CreateMemoizR(async () => await q.Get() + await p.Get());
-        var d = f.CreateMemoizR(async () => await c.Get());
-        Assert.Equal(2, await d.Get());
-
-        await t.Set(10);
-        check.Arm();
-        var pull = Task.Run(() => c.Get());
-        await check.ReadDone;
-        await s.Set(2);
-        check.Proceed();
-        Assert.Equal(12, await pull);
-        Assert.Equal(12, await d.Get());
-
-        await WriteWithPRecomputedMidCascade(s, p, gate, 3);
-        Assert.Equal(13, await d.Get());
-    }
-
-    [Theory(Timeout = 10000)]
-    [InlineData(MemoFactoryOptions.None)]
-    [InlineData(MemoFactoryOptions.DisableCausalityStamps)]
-    public async Task ConcurrentMap_ComputingFromAValueItsParentReplaced_DoesNotKeepTheResult(MemoFactoryOptions options)
-    {
-        var f = new MemoFactory(options: options);
-        var (s, p, gate) = GatedSource(f);
-        var slow = new RecomputeGate();
-        var map = f.CreateConcurrentMap(
-            _ => p.Get(),
-            async _ =>
-            {
-                var v = await p.Get();
-                await slow.PauseIfArmedAsync();
-                return v * 10;
-            });
-
-        slow.Arm();
-        var evaluation = Task.Run(() => map.Get());
-        await slow.ReadDone;
-
-        await WriteWithPRecomputedMidCascade(s, p, gate, 2, async () =>
-        {
-            slow.Proceed();
-            await evaluation;
-        });
-
-        Assert.Equal([2, 20], await map.Get());
-    }
-
-    [Theory(Timeout = 10000)]
-    [InlineData(MemoFactoryOptions.None)]
-    [InlineData(MemoFactoryOptions.DisableCausalityStamps)]
-    public async Task Reaction_ActingOnAValueItsParentReplaced_RunsAgain(MemoFactoryOptions options)
-    {
-        var f = new MemoFactory(options: options);
-        var (s, p, gate) = GatedSource(f);
-        var last = -1;
-        using var acting = new ManualResetEventSlim();
-        using var finish = new ManualResetEventSlim();
-        var r = f.CreateReaction(p, v =>
-        {
-            Volatile.Write(ref last, v);
-            if (v == 1)
-            {
-                acting.Set();
-                finish.Wait(5000);
-            }
-        });
-        Assert.True(await Task.Run(() => acting.Wait(5000)));
-
-        await WriteWithPRecomputedMidCascade(s, p, gate, 2, async () =>
-        {
-            finish.Set();
-            await TestHelpers.WaitForConvergenceAsync(() => !r.IsPendingSnapshot);
-        });
-
-        await TestHelpers.WaitForConvergenceAsync(() => Volatile.Read(ref last) == 2, 1000);
-        Assert.Equal(2, Volatile.Read(ref last));
-        GC.KeepAlive(r);
-    }
-
-    // Several dependencies are read on flows of their own, outside the reaction's capture.
-    [Theory(Timeout = 10000)]
-    [InlineData(MemoFactoryOptions.None, false)]
-    [InlineData(MemoFactoryOptions.None, true)]
-    [InlineData(MemoFactoryOptions.DisableCausalityStamps, false)]
-    [InlineData(MemoFactoryOptions.DisableCausalityStamps, true)]
-    public async Task ReactionOnTwoMemos_ActingOnAValueItsParentReplaced_RunsAgain(MemoFactoryOptions options, bool parentIsClean)
-    {
-        var f = new MemoFactory(options: options);
-        var (s, p, gate) = GatedSource(f);
-        if (parentIsClean)
-        {
-            await p.Get();
-        }
-        var t = f.CreateSignal(0);
-        var q = f.CreateMemoizR(async () => await t.Get());
-        var last = -1;
-        using var acting = new ManualResetEventSlim();
-        using var finish = new ManualResetEventSlim();
-        var r = f.CreateReaction(q, p, (_, v) =>
-        {
-            Volatile.Write(ref last, v);
-            if (v == 1)
-            {
-                acting.Set();
-                finish.Wait(5000);
-            }
-        });
-        Assert.True(await Task.Run(() => acting.Wait(5000)));
-
-        await WriteWithPRecomputedMidCascade(s, p, gate, 2, async () =>
-        {
-            finish.Set();
-            await TestHelpers.WaitForConvergenceAsync(() => !r.IsPendingSnapshot);
-        });
-
-        await TestHelpers.WaitForConvergenceAsync(() => Volatile.Read(ref last) == 2, 1000);
-        Assert.Equal(2, Volatile.Read(ref last));
-        GC.KeepAlive(r);
     }
 }

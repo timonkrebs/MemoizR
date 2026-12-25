@@ -401,7 +401,8 @@ public class TransitionTests
         });
         var mB = f.CreateMemoizR(async () => await vb.Get() * 2);
         var observed = 0;
-        var r = f.BuildReaction().CreateAdvancedReaction(async () =>
+        var timeProvider = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        var r = f.BuildReaction().AddTimeProvider(timeProvider).CreateAdvancedReaction(async () =>
         {
             try
             {
@@ -423,6 +424,7 @@ public class TransitionTests
         await va.Set(2);
         await vb.Set(5);
         t.Dispose();
+        timeProvider.Advance(TimeSpan.FromSeconds(1)); // one update for both writes
 
         await t.Settled;
         Assert.Equal(10, Volatile.Read(ref observed));
@@ -459,13 +461,63 @@ public class TransitionTests
         Assert.False(t.IsPending);
     }
 
+    // Parallel writes can register in any order. Here the clock of another reaction holds up the thread of
+    // the first one: by the time it registers, the reaction has run for it and has failed on the second.
     [Fact(Timeout = 10000)]
-    public async Task Transition_TracksWritesThroughAnAlreadyDirtyMemo()
+    public async Task Transition_WhoseFirstWriteRegistersLast_KeepsTheFaultOfTheSecond()
+    {
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        var slowClock = new HookedTimeProvider();
+        var f = new MemoFactory();
+        var a = f.CreateSignal(0);
+        var b = f.CreateSignal(0);
+        var other = f.BuildReaction().AddTimeProvider(slowClock).CreateReaction(a, _ => { });
+        await TestHelpers.WaitForConvergenceAsync(() => !other.IsPendingSnapshot);
+        var r = f.BuildReaction().AddTimeProvider(clock).CreateReaction(a, b, (_, x) =>
+        {
+            if (x == 5)
+            {
+                throw new InvalidOperationException("boom");
+            }
+        });
+        await TestHelpers.WaitForConvergenceAsync(() => !r.IsPendingSnapshot);
+        await b.Set(1); // starts the update that the first write is going to rely on
+
+        using var isHeldUp = new ManualResetEventSlim();
+        using var proceed = new ManualResetEventSlim();
+        slowClock.OnCreateTimer = () =>
+        {
+            isHeldUp.Set();
+            proceed.Wait();
+        };
+        var t = f.BeginTransition();
+        var first = Task.Run(() => a.Set(1), TestContext.Current.CancellationToken);
+        isHeldUp.Wait(TestContext.Current.CancellationToken);
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        await TestHelpers.WaitForConvergenceAsync(() => !r.IsPendingSnapshot);
+        await b.Set(5);
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        await TestHelpers.WaitForConvergenceAsync(() => !r.IsPendingSnapshot);
+        proceed.Set();
+        await first;
+        t.Dispose();
+
+        var aggregate = await Assert.ThrowsAsync<AggregateException>(() => t.Settled);
+        Assert.Equal("boom", Assert.Single(aggregate.InnerExceptions).Message);
+        GC.KeepAlive(other);
+    }
+
+    [Theory(Timeout = 10000)]
+    [InlineData("memo")]
+    [InlineData("race")]
+    public async Task Transition_TracksWritesThroughAnAlreadyDirtyNode(string kind)
     {
         var timeProvider = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
         var f = new MemoFactory();
         var v = f.CreateSignal(1);
-        var m = f.CreateMemoizR(async () => await v.Get() * 2);
+        IStateGetR<int> m = kind == "race"
+            ? f.CreateConcurrentRace<int, int>(async () => await v.Get() * 2, (_, x) => Task.FromResult(x))
+            : f.CreateMemoizR(async () => await v.Get() * 2);
         var observed = 0;
         var r = f.BuildReaction()
             .AddTimeProvider(timeProvider)
@@ -489,6 +541,37 @@ public class TransitionTests
         await t.Settled;
         Assert.Equal(10, Volatile.Read(ref observed));
         Assert.False(t.IsPending);
+        GC.KeepAlive(r);
+    }
+
+    // The tagged write has to pass nodes that have notified their observers already, but not once per
+    // path: there are eight of them to the last memo here, and twice as many with every further level.
+    [Fact(Timeout = 10000)]
+    public async Task Transition_WritingToAGraphWithManyPaths_PassesEveryNodeOnce()
+    {
+        var f = new MemoFactory();
+        var s = f.CreateSignal(1);
+        Func<Task<int>> top = async () => await s.Get();
+        foreach (var _ in Enumerable.Range(0, 3))
+        {
+            var source = top;
+            var left = f.CreateMemoizR(source);
+            var right = f.CreateMemoizR(source);
+            top = async () => await left.Get() + await right.Get();
+        }
+        var last = f.CreateMemoizR(top);
+        var gate = new CascadeGate();
+        last.AddObserver(gate);
+        Assert.Equal(8, await last.Get());
+
+        using (f.BeginTransition())
+        {
+            await s.Set(2);
+            Assert.Equal(1, gate.Cascades);
+            await s.Set(3);
+            Assert.Equal(2, gate.Cascades);
+        }
+        Assert.Equal(24, await last.Get());
     }
 
     // The source was cut short, so nobody knows whether it has a new value. That used to count as "it
@@ -582,5 +665,29 @@ public class TransitionTests
         gate.SetResult();
         await t.Settled;
         await TestHelpers.WaitForConvergenceAsync(() => !Volatile.Read(ref spinnerShown));
+    }
+
+    // Reads in parallel can wire a circle into the graph (b here gets a as its observer, and the other way
+    // round). A write that has to pass every node must not go round in it, or the stack overflows.
+    [Fact(Timeout = 10000)]
+    public async Task Transition_WritingIntoAGraphThatIsReadInParallel_ComesBack()
+    {
+        var f = new MemoFactory();
+        var s = f.CreateSignal(1);
+        var a = f.CreateMemoizR(async () =>
+        {
+            var v = await s.Get();
+            await Task.Delay(20);
+            return v;
+        });
+        var b = f.CreateMemoizR(async () => await a.Get() + 1);
+        var m = f.CreateMemoizR(async () => (await Task.WhenAll(a.Get(), b.Get())).Sum());
+        Assert.Equal(3, await m.Get());
+
+        using (f.BeginTransition())
+        {
+            await s.Set(2);
+        }
+        Assert.Equal(5, await m.Get());
     }
 }

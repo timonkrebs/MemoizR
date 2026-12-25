@@ -2,13 +2,16 @@ namespace MemoizR.Reactive;
 
 public abstract class ReactionBase : SignalHandlR, IMemoizR, IDisposable
 {
-    // Guards the debounce scheduling state (cts swap + invalidate + spawn). A dedicated lock
-    // object, NOT lock(this): the reaction instance is public, so user code locking it could
-    // deadlock the whole invalidation cascade.
+    // Makes an invalidation and the look at isScheduled one step. A dedicated lock object, NOT
+    // lock(this): the reaction instance is public, so user code locking it could deadlock the whole
+    // invalidation cascade.
     private readonly Lock staleLock = new();
-    private CancellationTokenSource cts = new();
+
+    // Whether an update is waiting for its turn. It is going to see every invalidation until then.
+    private bool isScheduled;
+    private readonly CancellationTokenSource disposal = new();
     private volatile bool disposed;
-    // State is invalidated by Stale (under lock(this), driven by a Set on another flow) and
+    // State is invalidated by Stale (under staleLock, driven by a Set on another flow) and
     // committed by the recompute under the node mutex + ContextLock. The inherited cell's
     // generation guard stops the recompute from committing Clean over a Stale that arrived
     // mid-evaluation -- the cross-flow lost-update race, which for a reaction means a missed
@@ -143,15 +146,8 @@ public abstract class ReactionBase : SignalHandlR, IMemoizR, IDisposable
     {
         disposed = true;
         Pause();
-        CancellationTokenSource pending;
-        lock (staleLock)
-        {
-            pending = cts;
-        }
-        // Cancel OUTSIDE the monitor: canceling runs the pending debounced update's delay
-        // continuation inline on this stack. Dropping it means the dead reaction's update never
-        // re-acquires locks or re-runs the parent scan.
-        pending.Cancel();
+        // An update that is still waiting out its debounce has nothing left to do.
+        disposal.Cancel();
         RemoveParentObservers();
         // A dead reaction will never commit: release waiters (transitions) instead of leaving
         // them pending forever (ADR 0007).
@@ -300,67 +296,54 @@ public abstract class ReactionBase : SignalHandlR, IMemoizR, IDisposable
         return Context.UpdateUnderLockAsync(mutex, UpdateIfNecessary);
     }
 
-    internal Task Stale(CacheState state, TimeSpan debounceTime)
+    private void Stale(CacheState state, TimeSpan debounceTime, Cascade cascade)
     {
         if (disposed)
         {
-            return Task.CompletedTask;
+            return;
         }
 
-        // Resolved before the locked region: the tag rides the writing flow (the invalidation
-        // cascade runs synchronously inside the Set), and registration happens after the
-        // monitor exits -- the transition's recovery checks make that ordering free.
+        // The tag rides the writing flow: the invalidation cascade runs synchronously inside the Set.
         var transition = TransitionFlow.Current;
-        int invalidationGeneration;
-        bool pendingRose;
+        var pendingRose = false;
 
-        CancellationTokenSource superseded;
         lock (staleLock)
         {
             // Escalate and bump the generation so an in-flight recompute can't commit Clean over
-            // this invalidation; the debounce below still (re)schedules the update regardless.
+            // this invalidation; it still schedules an update, or relies on the one that waits.
             // The post-bump generation is this invalidation's wavefront membership: a commit
             // reflects it exactly when its token is >= this value (ADR 0007).
-            stateCell.Invalidate(state, out invalidationGeneration);
+            stateCell.Invalidate(state, out var invalidationGeneration);
 
-            // Every Stale spawns exactly one debounced update, whose outermost finally
-            // decrements -- so the count is exactly "scheduled or running updates", and its
-            // zero-crossings drive IsPending.
-            pendingRose = Interlocked.Increment(ref pendingCount) == 1;
+            if (transition != null)
+            {
+                // Not before Context.Lock is free: it can complete Settled, which calls the
+                // SynchronizationContext of whoever awaits that. The transition's recovery checks make
+                // the order of this and the update free.
+                cascade.StartReactions += () => transition.RegisterReached(this, invalidationGeneration);
+            }
 
-            superseded = cts;
-            cts = new();
+            // An invalidation does not restart a timer that is running, or steady writes would starve
+            // the reaction.
+            if (!isScheduled)
+            {
+                isScheduled = true;
 
-            // Open the cancellable window NOW, not when the debounced update starts running:
-            // Cancel() must be able to abort an update that is scheduled but still waiting out
-            // its debounce. Every Stale spawns exactly one RunDebouncedUpdateAsync, whose
-            // outermost finally exits the scope (including the superseded-early-return path),
-            // so the refcount stays balanced under coalescing. Entering BEFORE cancelling the
-            // superseded task below also keeps the refcount from dipping to zero mid-supersession
-            // (a dip tears down the shared CancellationTokenSource under live evaluations).
-            Context.EnterEvaluationScope();
+                // Every scheduled update decrements in its outermost finally -- so the count is
+                // exactly "scheduled or running updates", and its zero-crossings drive IsPending.
+                pendingRose = Interlocked.Increment(ref pendingCount) == 1;
 
-            // Fire-and-forget the debounced update. A newer Stale cancels this token, so a
-            // superseded update is skipped entirely instead of running anyway (the previous
-            // ContinueWith ran even on cancellation, flooding the thread pool with redundant
-            // updates and starving it).
-            _ = RunDebouncedUpdateAsync(debounceTime, cts.Token);
+                cascade.StartReactions += () => _ = RunDebouncedUpdateAsync(debounceTime);
+            }
         }
 
-        // Cancel OUTSIDE the monitor: cancellation runs the superseded task's delay continuation
-        // inline on this stack, and that continuation takes other locks (ExitEvaluationScope).
-        superseded.Cancel();
-
-        transition?.RegisterReached(this, invalidationGeneration);
         if (pendingRose)
         {
             SchedulePendingPublish();
         }
-
-        return Task.CompletedTask;
     }
 
-    private async Task RunDebouncedUpdateAsync(TimeSpan debounceTime, CancellationToken token)
+    private async Task RunDebouncedUpdateAsync(TimeSpan debounceTime)
     {
         // This detached task inherits the triggering Set's ExecutionContext -- including any
         // ambient transition tag. The update's incidental Stales (commit-refused renotifies,
@@ -369,27 +352,36 @@ public abstract class ReactionBase : SignalHandlR, IMemoizR, IDisposable
         // ExecutionContext boundary), so the caller's tag is untouched.
         TransitionFlow.Suppress();
 
-        // Balances the EnterEvaluationScope performed by the Stale that spawned this task --
-        // on the full-run path AND the superseded-early-return path.
+        // Open the cancellable window before the debounce: Cancel() must be able to abort an update
+        // that is still waiting it out. Not in Stale, which holds the lock of the context that is
+        // being written: a reaction can observe nodes of two contexts, and two writes would wait for
+        // each other's lock.
+        Context.EnterEvaluationScope();
         try
         {
             // Hop off the caller's stack first: with a zero debounce, Task.Delay completes
             // synchronously (plain ConfigureAwait(false) does not yield on a completed task)
             // and this "fire-and-forget" would otherwise run the WHOLE update -- including the
-            // user's Execute body -- inline inside Stale's monitor (and, for the initial run,
-            // inside the builder's factory lock). ForceYielding instead of an extra Task.Yield:
+            // user's Execute body -- inline inside the Set that triggered it (and, for the initial
+            // run, inside the builder's factory lock). ForceYielding instead of an extra Task.Yield:
             // it always yields AND never captures the scheduling thread's SynchronizationContext
             // (Task.Yield does), so a Stale raised on a UI thread -- Set callers and reaction
             // builders under MemoizR.Wpf -- continues on the thread pool instead of queueing the
             // whole dependency-graph evaluation back onto the UI thread (#13).
             try
             {
-                await Task.Delay(debounceTime, timeProvider, token).ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+                await Task.Delay(debounceTime, timeProvider, disposal.Token).ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (disposed)
             {
-                // Superseded by a newer Stale before the debounce elapsed; nothing to do.
+                // Disposed before the debounce elapsed; nothing to do.
                 return;
+            }
+            catch
+            {
+                // The clock has refused the timer. Other writes may rely on this update already, so it does
+                // without the debounce. But not on the caller's stack, see above.
+                await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
             }
 
             // The node mutex serializes this update against a concurrent Resume() or another
@@ -409,6 +401,13 @@ public abstract class ReactionBase : SignalHandlR, IMemoizR, IDisposable
                 using (await mutex.LockAsync())
                 using (await scope.ContextLock.UpgradeableLockAsync())
                 {
+                    // Before the update looks at the state, so that a later invalidation schedules its
+                    // own. But not before it is our turn: during a run that takes longer than the
+                    // debounce, one update after the other would queue up behind it.
+                    lock (staleLock)
+                    {
+                        isScheduled = false;
+                    }
                     await UpdateIfNecessary().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                 }
             }
@@ -430,13 +429,13 @@ public abstract class ReactionBase : SignalHandlR, IMemoizR, IDisposable
         }
     }
 
-    Task IMemoizR.Stale(CacheState state)
+    void IMemoizR.Stale(CacheState state, Cascade cascade)
     {
-        return Stale(state, DebounceTime);
+        Stale(state, DebounceTime, cascade);
     }
 
-    // "An update is scheduled or running" (ADR 0007): incremented by every Stale, decremented
-    // when its spawned update finishes (committed, superseded, paused-out, or faulted). Note
+    // "An update is scheduled or running" (ADR 0007): incremented by a Stale that schedules one,
+    // decremented when that finishes (committed, paused-out, faulted, or disposed). Note
     // the asymmetry with transitions: a PAUSED reaction reads not-pending here (nothing is in
     // flight) while a transition it was reached by stays pending until a Resume commits.
     private int pendingCount;
@@ -460,7 +459,7 @@ public abstract class ReactionBase : SignalHandlR, IMemoizR, IDisposable
 
     // The last update fault, with the generation token that update ran against -- the fault
     // mirror of CacheStateCell.LastCleanCommitToken (ADR 0007): a listener registered AFTER a
-    // fault already fired (the fault can beat the registration when the debounce is zero)
+    // fault already fired (that of an update that was already under way)
     // recovers it by comparing the recorded token against its threshold. Recorded before
     // NotifyStabilizationFaulted so a registrant sees either the record or the notification.
     // Never cleared: generations only grow, so an old record can never satisfy a newer
@@ -494,7 +493,7 @@ public abstract class ReactionBase : SignalHandlR, IMemoizR, IDisposable
         TransitionFlow.Current = null;
         try
         {
-            Stale(CacheState.CacheDirty, TimeSpan.Zero);
+            Context.Mark(cascade => Stale(CacheState.CacheDirty, TimeSpan.Zero, cascade));
         }
         finally
         {

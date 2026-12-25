@@ -33,9 +33,9 @@ public sealed class EagerRelativeSignal<T> : MemoHandlR<T>, IStampedGetR<T>
         var scope = Context.GetOrCreateScope();
         try
         {
-            // There can be multiple threads updating the CacheState at the same time but no reads should be possible while in the process.
             using (await scope.ContextLock.ExclusiveLockAsync())
             {
+                Action? startReactions;
                 // The relative read-modify-write is serialized by lock (Lock); the per-node mutex
                 // adds nothing for a signal (it has no recompute to serialize -- ADR 0002 scopes
                 // the mutex to recomputing nodes), so, like Signal.Set, it is not taken.
@@ -43,19 +43,10 @@ public sealed class EagerRelativeSignal<T> : MemoHandlR<T>, IStampedGetR<T>
                 {
                     // Every Set bumps the causality trigger: a relative update always propagates
                     // CacheDirty (there is no equality short-cut here), so the trigger mirrors
-                    // exactly what observers are told (issue #39). A stamps-disabled context
-                    // builds no stamp at all.
-                    if (Context.StampsEnabled)
-                    {
-                        SetValueAndStamp(fn(Value), CausalityStamp.ForSignal(Id, ++trigger, Context.Epoch));
-                    }
-                    else
-                    {
-                        SetValueUnstamped(fn(Value));
-                    }
+                    // exactly what observers are told (issue #39).
+                    startReactions = WriteAndMark(fn(Value), ++trigger);
                 }
-
-                await PropagateStaleToObserversAsync(CacheState.CacheDirty);
+                startReactions?.Invoke();
             }
         }
         finally

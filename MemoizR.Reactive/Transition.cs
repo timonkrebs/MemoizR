@@ -41,7 +41,7 @@ public sealed class Transition : IDisposable, IAsyncDisposable, IStabilizationLi
     // commit reflects the wavefront's writes to that reaction exactly when its token is >= this
     // threshold (see IStabilizationListener).
     private readonly Dictionary<ReactionBase, int> outstanding = new();
-    private readonly Dictionary<ReactionBase, Exception> faults = new();
+    private readonly Dictionary<ReactionBase, ReactionBase.StabilizationFaultRecord> faults = new();
     // Every reaction this transition ever subscribed to. Listeners live until SETTLEMENT, not
     // until per-reaction completion: removing on completion raced a re-registration of the same
     // reaction by a later write in this still-open scope -- the stale removal could strip the
@@ -81,7 +81,9 @@ public sealed class Transition : IDisposable, IAsyncDisposable, IStabilizationLi
     /// <summary>
     /// Completes when the scope has been disposed (sealing the wavefront) AND every reached
     /// reaction has committed clean; faults with an AggregateException when any reached
-    /// reaction's update threw instead.
+    /// reaction's update threw instead. A run does not count if another write reaches the reaction
+    /// meanwhile, even though it shows the writes of the scope. So as long as others keep writing,
+    /// this may not complete.
     /// </summary>
     public Task Settled => settled.Task;
 
@@ -114,8 +116,8 @@ public sealed class Transition : IDisposable, IAsyncDisposable, IStabilizationLi
         await settled.Task.ConfigureAwait(false);
     }
 
-    // A tagged invalidation reached `reaction` (called by ReactionBase.Stale, outside its
-    // staleLock). Registration order vs. the scheduled update is free: a commit that races the
+    // A tagged invalidation reached `reaction` (called after the marking, see ReactionBase.Stale).
+    // Registration order vs. the scheduled update is free: a commit that races the
     // registration window is recovered by the LastCleanCommitToken check below, and a
     // dispose that races it by the IsDisposed check -- both re-drive the same threshold logic
     // the listener notification would have.
@@ -134,7 +136,12 @@ public sealed class Transition : IDisposable, IAsyncDisposable, IStabilizationLi
             }
 
             // A newer invalidation supersedes a recorded fault: the reaction gets another
-            // chance to commit inside this wavefront.
+            // chance to commit inside this wavefront. An older one does not (parallel writes can
+            // register in any order), because the run that has failed had seen it.
+            if (faults.TryGetValue(reaction, out var recorded) && recorded.Token >= threshold)
+            {
+                return;
+            }
             faults.Remove(reaction);
             if (outstanding.TryGetValue(reaction, out var existing))
             {
@@ -156,9 +163,9 @@ public sealed class Transition : IDisposable, IAsyncDisposable, IStabilizationLi
             reaction.AddStabilizationListener(this);
         }
         OnStabilizedCore(reaction, reaction.stateCell.LastCleanCommitToken);
-        // A fault can beat the registration the same way a commit can (a zero-debounce update
-        // faulting before the listener is added); the recorded fault token recovers it, gated
-        // by the same threshold as live fault notifications.
+        // A fault can beat the registration the same way a commit can (an update that was already
+        // under way faults before the listener is added); the recorded fault token recovers it,
+        // gated by the same threshold as live fault notifications.
         var fault = reaction.LastStabilizationFault;
         if (fault != null)
         {
@@ -224,7 +231,7 @@ public sealed class Transition : IDisposable, IAsyncDisposable, IStabilizationLi
             if (remove)
             {
                 outstanding.Remove(reaction);
-                faults[reaction] = exception;
+                faults[reaction] = new(token, exception);
                 isPending = outstanding.Count > 0;
                 completed = isSealed && outstanding.Count == 0 && !settled.Task.IsCompleted;
             }
@@ -245,7 +252,7 @@ public sealed class Transition : IDisposable, IAsyncDisposable, IStabilizationLi
         ReactionBase[] toUnsubscribe;
         lock (gate)
         {
-            recorded = [.. faults.Values];
+            recorded = [.. faults.Values.Select(x => x.Exception)];
             // Listener cleanup happens exactly once, at settlement (see `subscribed`); a
             // settled transition ignores every further registration, so nothing re-subscribes.
             toUnsubscribe = listenersCleaned ? [] : [.. subscribed];

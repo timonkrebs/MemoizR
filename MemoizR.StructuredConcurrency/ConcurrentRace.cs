@@ -180,17 +180,9 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
         });
     }
 
-    async Task IMemoizR.Stale(CacheState state)
+    void IMemoizR.Stale(CacheState state, Cascade cascade)
     {
-        // Like SignalHandlR.InvalidateAndPropagateAsync, an active write-wavefront observer
-        // (ADR 0007) overrides the already-notified pruning: the cascade must reach downstream
-        // reactions so the tagged write registers with them.
-        if (!stateCell.Invalidate(state, Context.NotificationRound) && !WavefrontFlow.IsActive)
-        {
-            return;
-        }
-
-        await PropagateStaleToObserversAsync(CacheState.CacheDirty);
+        InvalidateAndPropagate(state, cascade, CacheState.CacheDirty);
     }
 
     // Deliberately NO finalizer: the CancellationTokenSource is CONTEXT-wide and shared by every

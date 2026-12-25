@@ -79,17 +79,20 @@ block end and additionally awaits settlement itself.
 **Mechanics** (all hooks exist today):
 
 1. *Tagging.* `BeginTransition` sets an ambient `AsyncLocal<Transition?>` — the exact pattern
-   of `RaceBranchFlow` (`Context.cs`). `Signal.Set` → `PropagateStaleToObserversAsync` →
+   of `RaceBranchFlow` (`Context.cs`). `Signal.Set` → `PropagateStaleToObservers` →
    `IMemoizR.Stale` runs on the same async flow, so the tag arrives at every reached node
    with zero new plumbing.
-2. *Registration.* In `ReactionBase.Stale` (under `staleLock`, where the debounced update is
-   scheduled), a tagged invalidation registers `(reaction, transition)` — deduplicated per
+2. *Registration.* `ReactionBase.Stale` notes a tagged invalidation. Once the whole graph is marked
+   and `Context.Lock` is free again (concurrency.md §5), `(reaction, transition)` is registered. Not
+   earlier, because that can complete `Settled`, and so call foreign code. It is deduplicated per
    reaction, because coalesced staleness commits once.
 3. *Completion.* A reaction notifies its registered transitions when its update **commits
    clean** — the `stateCell.TryCommitClean(token)` success at the end of
    `ReactionBase.UpdateIfNecessary`/`Update`. A refused commit (newer invalidation won) is
    *not* completion; the rescheduled update completes it later. This is monotone and safe:
-   the reaction then reflects at-least-as-new state as the tagged write.
+   the reaction then reflects at-least-as-new state as the tagged write. But it takes a run
+   during which no other write arrives. As long as one does every time, the transition stays
+   pending, although the reaction has long shown the tagged write.
 4. *Termination edge cases*, each pinned by a test:
    - **Fault**: an `Execute` that throws completes the transition as faulted, carrying the
      exception (structured-concurrency-style error surfacing). The reaction stays Dirty per
@@ -114,14 +117,14 @@ The finest-grained, cheapest primitive, and the one Blazor/WPF bindings will act
 ```csharp
 var save = f.BuildReaction().CreateReaction(m1, v => viewModel.Value = v);
 save.IsPending   // IStateGetR<bool>: true from "a Stale scheduled an update"
-                 // until "that update committed clean"
+                 // until that update has run
 ```
 
 Protocol: an `int pendingCount` on `ReactionBase`, incremented in `Stale` when an update is
-scheduled, decremented on the superseded-early-return path of `RunDebouncedUpdateAsync` and
-on clean commit. The boolean projection `count > 0` is published on zero-crossings through a
-detached flow into an internal leaf signal. Supersession storms therefore keep
-`IsPending == true` continuously (correct: work *is* in flight) instead of flickering.
+scheduled, decremented when `RunDebouncedUpdateAsync` ends, whatever came of it. The boolean
+projection `count > 0` is published on zero-crossings through a detached flow into an internal leaf
+signal. While writes keep coming, it goes off after a run and on again with the next write, so about
+once per debounce time. If that write comes during the run, it stays on.
 
 Because `IsPending` is itself a graph node, "show a progress bar while revalidating, keep the
 current view" is just another reaction — Solid's `isPending`-preserves-the-DOM behavior falls
@@ -168,10 +171,12 @@ await run.Settled;               // the UI reflects the final outcome (patch gon
   **transition** (part A). Its guarantees:
   - *Apply* pushes a keyed patch onto the overlay signal — one ordinary `Set`.
   - *Confirm* writes the confirmed value to the base **and removes the patch**. The two
-    `Set`s land within one debounce window, so reactions coalesce them into a single update
-    and never render the intermediate frame; direct concurrent `Get`s can observe it, which
-    is acceptable for UI state and honestly stamped (each publication carries its own
-    causality evidence). A later `WriteBatch` API (one exclusive acquisition, one combined
+    `Set`s follow each other immediately, so reactions nearly always coalesce them into a single
+    update. Only if a debounce window ends just between them, the item shows twice for one frame,
+    confirmed and pending. That can be a window that an earlier write has opened or, with the default
+    of 1 ms, their own (mostly in the first action of a process). Direct concurrent `Get`s can observe
+    that, too, which is acceptable for UI state and honestly stamped (each publication carries its
+    own causality evidence). A later `WriteBatch` API (one exclusive acquisition, one combined
     propagation) can make the pair atomic for non-UI consumers — explicitly out of scope
     here.
   - *Rollback* is the `catch`/cancellation path: remove the patch, nothing else. The base
@@ -224,8 +229,8 @@ propagation core without a Coyote story.
 
 | Phase | Deliverable | Key touch points | Tests |
 |---|---|---|---|
-| **1. Core instrumentation** | Internal *stabilization notification* (the missing "committed clean" half of the observer protocol, internal-only); `MemoBase<T>.Invalidate()`; ambient transition tagging (`AsyncLocal`, `RaceBranchFlow` pattern) | `CacheStateCell`, `SignalHandlR.CommitCleanOrRenotifyAsync`, `MemoBase`, `Context` | Coyote interleavings for notify-vs-invalidate races; `Invalidate()` storm tests alongside `StormTests` |
-| **2. Transitions + `IsPending`** (`MemoizR.Reactive`) | `Transition` (`IsPending`/`Pending`/`Settled`/`Exception`), `MemoFactory.BeginTransition()`, `ReactionBase.pendingCount` + `Reaction.IsPending` | `ReactionBase.Stale`, `RunDebouncedUpdateAsync`, `UpdateIfNecessary` commit sites | `FakeTimeProvider` debounce tests (supersession keeps pending true; zero-crossing publishes once); fault/dispose/pause edge cases; Coyote on the counter |
+| **1. Core instrumentation** | Internal *stabilization notification* (the missing "committed clean" half of the observer protocol, internal-only); `MemoBase<T>.Invalidate()`; ambient transition tagging (`AsyncLocal`, `RaceBranchFlow` pattern) | `CacheStateCell`, `SignalHandlR.CommitCleanOrRenotify`, `MemoBase`, `Context` | Coyote interleavings for notify-vs-invalidate races; `Invalidate()` storm tests alongside `StormTests` |
+| **2. Transitions + `IsPending`** (`MemoizR.Reactive`) | `Transition` (`IsPending`/`Pending`/`Settled`), `MemoFactory.BeginTransition()`, `ReactionBase.pendingCount` + `Reaction.IsPending` | `ReactionBase.Stale`, `RunDebouncedUpdateAsync`, `UpdateIfNecessary` commit sites | `FakeTimeProvider` debounce tests (zero-crossing publishes once); fault/dispose/pause edge cases; Coyote on the counter |
 | **3. Optimistic state** | `CreateOptimistic`, `Patch` overlay, `CreateAction` (structured job + transition + rollback) | New files in `MemoizR.Reactive` (or a new `MemoizR.Optimistic`); no core changes beyond phase 1 | Lifecycle table from the Solid PDF as a test matrix: initial → apply → in-flight → confirm → rollback; overlapping actions; cancellation; strict-mode Sendable patches |
 | **4. UI packages** | `MemoizR.Blazor` (executor, DI, `MemoizRComponentBase`), optimistic-todo sample (Server + WASM); WPF sample update, optional `BindableValue<T>` | New project; mirrors `MemoizR.Wpf` | bUnit component tests (render coalescing, dispose-during-prerender, `IsPending` snapshot flips); manual sample validation |
 | **5. Hardening & docs** | README section, architecture doc chapter, analyzer follow-ups (e.g. flag non-pure patch functions, `Set` outside actions on optimistic bases), `WriteBatch` decision | `MemoizR.Analyzers`, docs | Analyzer golden tests |
@@ -243,7 +248,8 @@ Where the landed code deliberately deviates from the sketches above:
   against the invalidation's post-bump generation (`Invalidate(state, out generationAfter)`),
   with a `LastCleanCommitToken` recovery read that makes registration-vs-commit ordering free.
   A faulted reaction update notifies `OnStabilizationFaulted`; a disposed reaction releases
-  its waiters (`int.MaxValue` satisfies every threshold).
+  its waiters (`int.MaxValue` satisfies every threshold). Parallel writes can register in any
+  order, so the transition keeps the token with a fault: only a newer invalidation supersedes it.
 - The ambient tag (`TransitionFlow`) lives in `MemoizR.Reactive`, not core: both its writer
   (`BeginTransition` / action runs) and its reader (`ReactionBase.Stale`) are in the Reactive
   assembly. Detached runtime flows — debounced updates, pending-publish pumps — suppress the
@@ -251,7 +257,8 @@ Where the landed code deliberately deviates from the sketches above:
   propagation) would re-arm it forever.
 - The action sketch's explicit `Confirm` step was dropped: a run's patches are removed
   unconditionally when the body ends, so "confirm" is simply the body writing the source of
-  truth before returning — one less concept, same lifecycle table.
+  truth before returning — one less concept, same lifecycle table. That write should be the last
+  step, because until the body ends the confirmed value and the patch are both visible.
 - A run's body gets no graph scope, so every read and write in it gets one of its own, as at the top
   level. On the scope of the flow that starts the run (an update of a reaction, say) its writes would
   count as nested in that one and be refused. And on one scope for the whole body, two parallel reads
@@ -263,7 +270,8 @@ Where the landed code deliberately deviates from the sketches above:
   `WavefrontFlow`, an opaque ambient the Reactive tag rides in): the pruning optimization is sound
   for invalidation but would hide the write from downstream registrations — a transition through
   an already-dirty memo could settle before the write's effects applied, and repeated writes
-  could not raise registered thresholds. Untagged writes keep the pruned cascade. Fault
+  could not raise registered thresholds. But it does not take every path to a node. Untagged writes
+  keep the pruned cascade. Fault
   notifications carry the faulted update's generation token and are gated by the same
   threshold rule as commits, so an old in-flight failure cannot fault a newer wavefront whose
   superseding update is still owed a commit.
@@ -300,8 +308,9 @@ Where the landed code deliberately deviates from the sketches above:
   the docs must say so (a lazy memo nobody observes is never "pending").
 - Optimistic rollback is correct by construction (overlay removal), at the cost of one extra
   node + one list signal per optimistic view — negligible against the recompute it fronts.
-- The debounce window doubles as the write-batching mechanism; the `WriteBatch` question is
-  deferred, not decided.
+- The debounce window doubles as the write-batching mechanism, but only for writes that follow each
+  other closely: it opens with the first one, and further ones do not extend it. The `WriteBatch`
+  question is deferred, not decided.
 
 ## Alternatives considered
 

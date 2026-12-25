@@ -58,7 +58,7 @@ public class StabilizationAndInvalidateTests
         var executions = 0;
         var r = f.BuildReaction().CreateReaction(m, v => Interlocked.Increment(ref executions));
 
-        await TestHelpers.WaitForConvergenceAsync(() => Volatile.Read(ref executions) == 1);
+        await TestHelpers.WaitForConvergenceAsync(() => Volatile.Read(ref executions) == 1 && !r.IsPendingSnapshot);
 
         // The reaction's stabilization notification doubles as the deterministic "this update
         // pass finished" probe -- it fires on the CacheCheck resolution even when the action
