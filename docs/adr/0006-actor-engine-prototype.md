@@ -73,10 +73,11 @@ computation is found through a context-agnostic flow-ambient marker set by the l
 evaluation paths (a computation of ANY context is the same staleness, so the node's own context
 must not be the only one checked); `Untrack` remains the escape hatch for a deliberate snapshot
 read. Frames **expire** when their evaluation commits or faults, so deferred work that captured
-the flow's `ExecutionContext` inside a computation (`Task.Run` — the documented way to schedule
-a write for after the evaluation) reads as outside any evaluation instead of being falsely
-rejected by its stale frame. The mirror direction — an actor computation reading a lock-engine
-node, the same silent staleness seen from the other side — is guarded at the lock engine's read
+the flow's `ExecutionContext` inside a computation (`Task.Run`, for example) reads as outside any
+evaluation instead of being falsely rejected by its stale frame. Work that starts while the
+evaluation is still running is rejected, so `Task.Run` alone is no reliable way to schedule a
+write for after it (see [MZR003](../diagnostics.md#mzr003) for the lock engine's way out). The
+mirror direction — an actor computation reading a lock-engine node, the same silent staleness seen from the other side — is guarded at the lock engine's read
 entry points, gated on the actor engine being **engaged** at all (a static flag set by the first
 actor node): a process that never creates actor nodes pays one predictable branch per read, not
 an AsyncLocal probe, which is what kept this direction open until now. A dependency cycle that

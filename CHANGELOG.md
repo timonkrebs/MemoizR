@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 ## [Unreleased]
 
 ### Added
+- `docs/diagnostics.md` explains each analyzer rule with an example that triggers it and the same
+  program fixed, and the rules' help links point there. A test compiles these examples and the ones
+  in the READMEs, four of which did not compile.
 - First data-race safety layer for the user boundary (issue #36, see ADR 0003): a `[Sendable]`
   attribute, structural verification via `SendableChecker`, and an opt-in
   `MemoFactoryOptions.StrictSendableChecks` factory mode that rejects, at node creation,

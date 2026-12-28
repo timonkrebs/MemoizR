@@ -51,7 +51,8 @@ await m3.Get(); // No operation, result remains 6 (because the last time the gra
 MemoizR can also handle scenarios where the graph is not stable at runtime, making it adaptable to changing dependencies.
 
 ```cs
-var m3 = f.CreateMemoizR(async() => await v1.Get() ? await m1.Get() : await m2.Get());
+var useFirst = f.CreateSignal(true);
+var m4 = f.CreateMemoizR(async() => await useFirst.Get() ? await m1.Get() : await m2.Get());
 ```
 
 ### **Declarative Structured Concurrency**
