@@ -667,7 +667,7 @@ public class TransitionTests
         await TestHelpers.WaitForConvergenceAsync(() => !Volatile.Read(ref spinnerShown));
     }
 
-    // Reads in parallel can wire a circle into the graph (b here gets a as its observer, and the other way
+    // Reads in parallel can wire a cycle into the graph (b here gets a as its observer, and the other way
     // round). A write that has to pass every node must not go round in it, or the stack overflows.
     [Fact(Timeout = 10000)]
     public async Task Transition_WritingIntoAGraphThatIsReadInParallel_ComesBack()

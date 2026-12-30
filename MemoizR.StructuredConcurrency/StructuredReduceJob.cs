@@ -29,11 +29,9 @@ public sealed class StructuredReduceJob<T> : OwnedStructuredJob<T>
     {
         // A capture of its own, as in StructuredResultsJob: on a shared one, a memo that a sibling is
         // computing would take what we read for a source of its own, and the reduction would lose it.
-        // The ContextLock stays that of the evaluation, so a Set in here still throws. The local is the
-        // only strong root of the scope.
+        // The local is the only strong root of the scope.
         var evaluation = context.ReactionScope;
-        var scope = context.ForceNewScope();
-        scope.ContextLock = evaluation.ContextLock;
+        var scope = context.ForceNewScope(evaluation.ContextLock);
         scope.CurrentReaction = owner;
         try
         {

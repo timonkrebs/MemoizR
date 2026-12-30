@@ -310,11 +310,10 @@ public class ConcurrencyHardeningTests
         GC.KeepAlive(m);
     }
 
-    // Untrack on an unpinned flow is a no-op by construction (a throwaway scope's CurrentReaction
-    // is always null); it must not mint/register scopes, and on a pinned flow the listener must
-    // be restored onto the SAME scope instance that was nulled.
+    // Outside of a computation, Untrack just runs the body; it must not mint/register scopes. Inside of
+    // one, the flow must have its own scope back afterwards.
     [Fact(Timeout = 5000)]
-    public async Task Untrack_RunsBody_WithoutLeakingScopes_AndRestoresListener()
+    public async Task Untrack_RunsBody_WithoutLeakingScopes_AndRestoresTheScope()
     {
         var f = new MemoFactory();
 
@@ -322,17 +321,17 @@ public class ConcurrencyHardeningTests
         Assert.Equal(43, await f.Untrack(async () => { await Task.Yield(); return 43; }));
         Assert.Equal(0, f.Context.RegisteredScopeCount); // unpinned flow: nothing registered
 
-        var scope = f.Context.GetOrCreateScope(); // pin this flow
-        var m = f.CreateMemoizR(async () => 1);
-        scope.CurrentReaction = m;
-
-        f.Untrack(() =>
+        MemoizR<int>? m = null;
+        m = f.CreateMemoizR(async () =>
         {
-            Assert.Null(f.Context.ReactionScope.CurrentReaction); // capture suspended inside
-            return 0;
+            var scope = f.Context.ReactionScope;
+            var isTracked = f.Untrack(() => f.Context.ReactionScope.CurrentReaction != null);
+            isTracked |= await f.Untrack(async () => f.Context.ReactionScope.CurrentReaction != null);
+            Assert.False(isTracked);
+            Assert.Same(scope, f.Context.ReactionScope);
+            Assert.Same(m, scope.CurrentReaction);
+            return 1;
         });
-
-        Assert.Same(m, scope.CurrentReaction); // restored onto the same instance
-        GC.KeepAlive(scope);
+        Assert.Equal(1, await m.Get());
     }
 }

@@ -53,9 +53,8 @@ internal static class ActorFlowGuards
     // permanent staleness, so the read is rejected on the flow. The evaluating computation is
     // found through the context-agnostic LockEngineFlow ambient (a computation of ANY context
     // on this flow is the same staleness, so the node's own context must not be the only one
-    // checked), and its capture state re-checked through that context -- which keeps
-    // Context.Untrack working as the escape hatch: an untracked snapshot read is exactly what
-    // it asks for (it clears CurrentReaction, so the capture predicate goes quiet).
+    // checked). Context.Untrack takes it off the flow and so stays the escape hatch: an untracked
+    // snapshot read is exactly what it asks for.
     public static void RejectUntrackedReadInsideLockComputation()
     {
         if (LockEngineFlow.Reader.Value is { IsCapturing: true })

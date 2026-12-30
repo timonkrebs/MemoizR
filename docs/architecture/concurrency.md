@@ -110,7 +110,7 @@ makes their lock-free reads safe (§4, discipline 3).
 A `MemoFactory` owns one `Context`; factories constructed with the same context key share a
 `Context` through a static weak map, so independent factories are isolated by default. A node looks
 for its reader in the scope of its *own* context, so it could never tell a computation of another one
-about a change. A memo, map, reduce or race that reads such a node therefore gets an
+about a change. A memo, map, reduction or race that reads such a node therefore gets an
 `InvalidOperationException` (`Context.RejectReaderOfAnotherContext`), unless the read is wrapped in
 `Untrack` of the reader's factory. (One that runs next to another read of the same computation, or on a
 flow that does not inherit the `ExecutionContext`, can slip through.) Only a reaction can depend on
@@ -130,7 +130,9 @@ Flow identity is carried by `AsyncLocal<double>` keys:
   shared by an enclosing evaluation whose scope must survive nested calls (e.g. `Resume()` inside
   a memo's fn).
 - `Context.ForceNewScope()` unconditionally mints a fresh scope — used by structured-concurrency
-  children that must *not* share their parent's dependency capture (§10).
+  children that must *not* share their parent's dependency capture (§10), and by `Untrack`, so that
+  whatever the computation reads meanwhile stays tracked. (It takes the `ContextLock` of the computation
+  along: a `Set` in it still throws if the signal belongs to the same context, see §8.)
 - `Context.ForgetScope()` leaves the flow without one — used by the body of an action, which is no part
   of the evaluation that has started it and can read in parallel.
 - The `Context.ReactionScope` getter is **lock-free**: it resolves the current flow's scope from
@@ -139,8 +141,9 @@ Flow identity is carried by `AsyncLocal<double>` keys:
   `Context.Lock` is *not* involved — nothing may assume scope resolution is serialized with
   `CheckDependenciesTheSame`. Because entries are only weakly held, every evaluation keeps its
   scope in a strong local (with `GC.KeepAlive`) for as long as it relies on the scope's — and
-  thus its `ContextLock`'s — identity. The key of a flow is the same for all contexts, but each one
-  registers its own scope under it.
+  thus its `ContextLock`'s — identity. Only an `Untrack` can return while its body goes on, so whatever
+  runs in there holds the scope through the reader on its flow (`LockEngineReader.UntrackedScope`). The
+  key of a flow is the same for all contexts, but each one registers its own scope under it.
 
 Each `ReactionScope` carries the flow's **dependency-capture state** (`CurrentReaction`,
 `CurrentGets`, `CurrentGetsIndex`) and the flow's **`ContextLock`**. The lock being *per-flow* is
@@ -325,6 +328,10 @@ write is marking the graph, a memo can still return its old value right after th
 the new one. That cannot happen in a memo that reads both, but it can if `CreateReaction` gets both as
 dependencies. It reads them without a lock, too (`ReactionBuilder.EvaluateOnOwnScopeAsync`), but only
 after the reaction has registered with them, so it runs again.
+
+The step has a price: while a write is marking the graph, no other write of the context gets on, and no
+computation that reads. And the lock is not fair. If a flow writes in a loop to a signal that hundreds of
+memos read, the others hardly get it, unless the loop pauses for about as long as the marking takes.
 
 Regression tests: `AtomicWriteTests`.
 
@@ -664,7 +671,7 @@ the ContextLock's job is intra-flow serialization plus the write/read asymmetry 
 
 ## 9. Lock ordering and deadlock freedom
 
-Every path acquires locks in the same global order, and the acquisition graph is acyclic:
+Every path acquires locks in the same global order:
 
 ```mermaid
 flowchart LR
@@ -678,10 +685,19 @@ flowchart LR
     CTX --> LEAF["SignalHandlR.Lock /<br/>PendingPublisher.gate"]
 ```
 
-- **Mutex order is child → parent**, following `Sources` up-links. The graph of up-links is a
-  DAG (a cycle in it would already be a logical cycle in the user's graph), and *nothing*
-  acquires a mutex while propagating *down*: `Stale` cascades and `MarkObserversDirty` touch
-  only monitors. So no mutex cycle exists.
+- **Mutex order is child → parent**, following `Sources` up-links, and *nothing* acquires a mutex
+  while propagating *down*: `Stale` cascades and `MarkObserversDirty` touch only monitors. So no mutex
+  cycle exists as long as what the computations wait for is a DAG. That is more than the up-links in use:
+  a memo that takes an untracked snapshot of itself or of something that reads it hangs, and so does one
+  that resumes a reaction which reads it. And there are two gaps even without that. Both end in a
+  deadlock, and whoever reads one of these nodes later hangs as well:
+  - *A dependency changes direction.* If `a` reads `b` or `b` reads `a`, depending on a signal, one flow
+    can still be evaluating `b` on the old value of the signal, while another evaluates `a` on the new
+    one. Each waits for the mutex of the other.
+  - *A computation reads in parallel* (`Task.WhenAll`, the branches of a `ConcurrentRace`). These reads
+    share one capture (§10), so a memo that one of them is computing can take what another reads for its
+    own source. That can leave a cycle of up-links that is not in the user's graph, and a later parent
+    scan along it waits for a mutex that its own flow holds.
 - **ContextLock acquisitions within one flow are reentrant** and therefore never self-block;
   cross-flow acquisitions target different lock instances entirely.
 - **Monitors never wrap an `await`** (the compiler rejects `await` under `lock`), so they
@@ -734,7 +750,8 @@ in the lock:
 | consequence | children's `ContextLock` acquisitions are independent | children acquire the *parent's* ContextLock **reentrantly and concurrently** — the lock serializes nothing between them, but a `Set` in a child throws (§8), if the signal belongs to the same context |
 
 What a child has started but not awaited stays on the scope of that child. So everything it reads, even
-after the run, still subscribes the map or the reduction, which costs needless runs.
+after the run, still subscribes the map or the reduction, which costs needless runs. And only the registry
+still holds that scope, weakly: in a reduction, a garbage collection then ends the guard against a `Set`.
 
 The exception/cancellation rule: any child fault cancels the
 whole resource group, the join is still awaited, and the faults are rethrown **aggregated**
@@ -831,7 +848,7 @@ Design points, each pinned by a test:
 | I6 | Fast-path reads are linearizable snapshots, never torn | volatile + `ValueBox` release/acquire (§7) | wide-struct + monotonicity stress |
 | I7 | A flow never deadlocks on its own ContextLock | flow-scoped reentrancy; impossible waits throw (§8) | recursion tests |
 | I8 | Lock handoff never corrupts the releasing flow's scope | `ReleaseWaiters` leaves `AsyncLocal` alone (§8) | `ReleasingFlow_DoesNotCorruptScope…` |
-| I9 | No lock-order cycles | child→parent mutexes, down-paths take monitors only and never two `Context.Lock`s, monitors never await (§9) | Coyote, suite under load, `Reactions_OnEachOthersFactory…` |
+| I9 | No lock-order cycles, except for the ones in §9 | child→parent mutexes, down-paths take monitors only and never two `Context.Lock`s, monitors never await (§9) | Coyote, suite under load, `Reactions_OnEachOthersFactory…` |
 | I10 | Join is the barrier: post-`WhenAll` reads need no locks | fork/join (§10) | structured suite |
 | I11 | Scopes are cleaned up only by their creator | `CreateNewScopeIfNeeded` → `bool` (§2) | `Reaction_ResumeInsideActiveEvaluation…` |
 | I12 | Reaction side effects are ordered per node | reaction mutex (§11) | `Reaction_ExecutionsNeverOverlap…` |

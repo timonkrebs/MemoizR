@@ -103,6 +103,31 @@ public class MemoFactoryTests
         Assert.Equal(22, await m.Get());
     }
 
+    // The memo is capturing on the same flow meanwhile, but it is not the one that reads.
+    [Fact(Timeout = 10000)]
+    public async Task Computation_CanReadANodeOfAnotherFactoryUntracked_WhileAMemoIsComputedThere()
+    {
+        var f = new MemoFactory();
+        var s = new MemoFactory().CreateSignal(1);
+        var slow = new RecomputeGate();
+        slow.Arm();
+        var own = f.CreateMemoizR(async () =>
+        {
+            await slow.PauseIfArmedAsync();
+            return 10;
+        });
+        var m = f.CreateMemoizR(async () => await f.Untrack(async () =>
+        {
+            var first = own.Get();
+            await slow.ReadDone;
+            var second = s.Get();
+            slow.Proceed();
+            return await first + await second;
+        }));
+
+        Assert.Equal(11, await m.Get());
+    }
+
     // A computation has started some work that goes on after it. While that work reads a memo of its own
     // factory, something is capturing on the scope it has inherited, but nothing depends on its reads.
     // That holds even if it had begun with the memo while the computation was still running.

@@ -16,7 +16,16 @@ public class ReactionScope
     internal volatile IMemoHandlR? CurrentReaction = null;
     internal volatile IMemoHandlR[] CurrentGets = [];
     internal volatile int CurrentGetsIndex;
-    internal AsyncAsymmetricLock ContextLock = new();
+    internal readonly AsyncAsymmetricLock ContextLock;
+
+    public ReactionScope() : this(new())
+    {
+    }
+
+    internal ReactionScope(AsyncAsymmetricLock contextLock)
+    {
+        ContextLock = contextLock;
+    }
 }
 
 public class Context
@@ -442,11 +451,11 @@ public class Context
     // The one mint-and-pin path: a fresh random key on the AsyncLocal plus a registry entry.
     // Callers MUST keep the returned scope strongly referenced for as long as they rely on its
     // identity (the registry holds it only weakly; see ReactionScope resurrection).
-    private ReactionScope MintAndPinScope()
+    private ReactionScope MintAndPinScope(AsyncAsymmetricLock? contextLock = null)
     {
         var key = Random.Shared.NextDouble();
         AsyncLocalScope.Value = key;
-        ReactionScope created = new();
+        ReactionScope created = new(contextLock ?? new());
         RegisterScope(key, created);
         return created;
     }
@@ -515,7 +524,7 @@ public class Context
     // one is capturing there meanwhile.
     internal void RejectReaderOfAnotherContext()
     {
-        if (LockEngineFlow.Reader.Value is { CanBeObserved: true } reader && reader.Context != this && reader.IsCapturing)
+        if (ReaderOfAnotherContext is { CanBeObserved: true })
         {
             throw new InvalidOperationException(
                 "A computation read a node that belongs to another MemoFactory. That node cannot tell it " +
@@ -525,6 +534,9 @@ public class Context
                 "factory for a deliberately untracked snapshot.");
         }
     }
+
+    private LockEngineReader? ReaderOfAnotherContext =>
+        LockEngineFlow.Reader.Value is { } reader && reader.Context != this && reader.IsCapturing ? reader : null;
 
     internal void CheckDependenciesTheSame(IMemoHandlR memoHandlR)
     {
@@ -570,10 +582,11 @@ public class Context
 
     // Pins a FRESH scope onto the current flow, replacing any inherited pin. Returns the scope;
     // the caller must keep it strongly referenced for the duration of its use (the registry holds
-    // it only weakly).
-    internal ReactionScope ForceNewScope()
+    // it only weakly). Whoever passes on the ContextLock of an evaluation stays inside of that: a
+    // Set of this context still throws.
+    internal ReactionScope ForceNewScope(AsyncAsymmetricLock? contextLock = null)
     {
-        return MintAndPinScope();
+        return MintAndPinScope(contextLock);
     }
 
     // For work that is no part of the evaluation that has started it: every read and write in it gets a
@@ -614,47 +627,43 @@ public class Context
 
     public T Untrack<T>(Func<T> fn)
     {
-        if (!HasFlowScope)
+        if (!CanLeaveScope)
         {
-            // An unpinned flow has no capturing reaction by construction; resolving the getter
-            // would only mint throwaway scopes whose CurrentReaction writes are dead stores.
             return fn();
         }
 
-        // Resolve ONCE: repeated getter access can observe different instances (the weakly-held
-        // scope can be collected and resurrected between accesses), in which case the restore
-        // below would land on a different scope than the one that was nulled.
-        var scope = ReactionScope;
-        var listener = scope.CurrentReaction;
-        scope.CurrentReaction = null;
+        var (key, reader) = (AsyncLocalScope.Value, LockEngineFlow.Reader.Value);
+        PinUntrackedScope();
         try
         {
             return fn();
         }
         finally
         {
-            scope.CurrentReaction = listener;
+            AsyncLocalScope.Value = key;
+            LockEngineFlow.Reader.Value = reader;
         }
     }
 
     public async Task<T> Untrack<T>(Func<Task<T>> fn)
     {
-        if (!HasFlowScope)
+        if (CanLeaveScope)
         {
-            return await fn();
+            PinUntrackedScope();
         }
+        return await fn();
+    }
 
-        var scope = ReactionScope;
-        var listener = scope.CurrentReaction;
-        scope.CurrentReaction = null;
-        try
-        {
-            return await fn();
-        }
-        finally
-        {
-            scope.CurrentReaction = listener;
-        }
+    // A scope is pinned for all contexts at once, so the computation of another one would no longer track
+    // its own reads either. The price: in a reaction of another factory that a computation of this one has
+    // resumed, Untrack has no effect.
+    private bool CanLeaveScope => HasFlowScope && ReaderOfAnotherContext == null;
+
+    // A scope of its own, like the child of a reduction: whatever the computation reads meanwhile stays
+    // tracked. The body is no part of that computation, so its reader is over from the start.
+    private void PinUntrackedScope()
+    {
+        LockEngineFlow.Reader.Value = new(this, false, ForceNewScope(ReactionScope.ContextLock)) { IsOver = true };
     }
 }
 

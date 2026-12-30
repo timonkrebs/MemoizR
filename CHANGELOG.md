@@ -100,20 +100,26 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   - The run sees the `AsyncLocal` values (`CultureInfo.CurrentCulture`, `Activity.Current`, the current
     user) of the write that has opened the debounce, no longer those of the last one.
 - A memo, `ConcurrentMap`, `ConcurrentMapReduce` or `ConcurrentRace` that reads a node of another
-  `MemoFactory` throws an `InvalidOperationException` (within an `AggregateException` if a child of a
-  map, reduce or race reads it). The node cannot tell it about a change, so a memo kept an outdated
-  value until something else made it run again. A race runs on every `Get` and was up to date, but
-  whoever cached its result was not. `CreateOptimistic` throws right away if its source belongs to
-  another factory. Share a context by key (`new MemoFactory("sharedKey")`), or wrap the read in
-  `Untrack` of the reader's factory if a snapshot is enough. (If a computation does several reads in
-  parallel, one of another factory can slip through.) `CreateReaction` can depend on nodes of other
-  factories, now also on a single one. (What the body of a `CreateAdvancedReaction` reads there is only
-  a snapshot.) But a reaction on a memo that throws just does not run. `Transition.Settled` passes the
-  exception on.
-- Flows that share a factory get in each other's way less. Every `Get` that has to compute registers its
-  flow with the context, and used to count all registered flows on that occasion, which takes every lock
-  of the table. Four flows, each of which writes and reads a chain of ten memos of its own, now need
-  about half the time.
+  `MemoFactory` throws an `InvalidOperationException`. (If a child of a map, reduction or race reads it,
+  that comes within an `AggregateException`. And like every child that fails, it also cancels all other
+  maps, reductions and races that are running in its factory.) The node cannot tell its reader about a
+  change, so a memo kept an outdated value until something else made it run again. A race runs on every
+  `Get` and was up to date, but whoever cached its result was not. `CreateOptimistic` throws right away
+  if its source belongs to another factory. Share a context by key (`new MemoFactory("sharedKey")`), or
+  wrap the read in `Untrack` of the reader's factory if a snapshot is enough. (If a computation does
+  several reads in parallel, one of another factory can slip through.) `CreateReaction` can depend on
+  nodes of other factories, now also on a single one. (What the body of a `CreateAdvancedReaction` reads
+  there is only a snapshot.) But a reaction on a memo that throws just does not run. `Resume` passes the
+  exception on, and so does `Transition.Settled` if a write of the transition reaches the memo.
+- `Transition.Settled`, and with it `await using (factory.BeginTransition())`, can throw where it used to
+  complete: if a map that a reaction reads is cut short, by `Cancel()` or because another map has failed
+  (see below).
+- `Untrack` of an async body without a result covers all of it, no longer only what comes before its
+  first `await`. A memo that depended on something only through the rest no longer does.
+- Flows that share a factory get in each other's way less once that has been busy. Every `Get` that has
+  to compute registers its flow with the context, and used to count all registered flows on that
+  occasion, which takes every lock of the table. After some thousand of them, four flows that each write
+  and read a chain of ten memos of their own needed more than twice as long as now.
 
 ### Fixed
 - A latent permanent-staleness hole in the lock-based engine — surfaced by the actor-engine work
@@ -163,15 +169,20 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   dependencies like that, too. While a write is marking the graph, a memo can return its old value
   right after the signal has returned the new one. (Such a reaction then runs once more.)
 
-  The price is that writes to different signals of a factory no longer run in parallel.
+  The price: while a write is marking the graph (up to 1 ms for 10,000 memos), other writes of the
+  factory and computations that read have to wait. If a flow writes in a loop to a signal that hundreds
+  of memos read, it nearly stops them, unless it pauses for about as long as the marking takes.
 - A write inside a transition or an action went through the graph once per path, which takes twice as
-  long with every further level of diamonds. If reads in parallel had left a circle in the graph, it
+  long with every further level of diamonds. If reads in parallel had left a cycle in the graph, it
   ended in a stack overflow. It now passes a node once, rarely twice.
 - The children of a `ConcurrentMapReduce` lost dependencies if they read memos. While one of them was
   computing a memo, what the others read counted as a source of that memo. The reduction then kept an
-  outdated value, and memos could depend on each other in a circle. Every child now has a capture of
-  its own, like the children of a `ConcurrentMap`. (Other reads that one computation does in parallel,
-  with `Task.WhenAll` or in the branches of a `ConcurrentRace`, can still get mixed up like that.)
+  outdated value, and memos could depend on each other in a cycle. Every child now has a scope of its
+  own, like the children of a `ConcurrentMap`. (Other reads that one computation does in parallel, with
+  `Task.WhenAll` or in the branches of a `ConcurrentRace`, can still get mixed up like that. Then a value
+  can stay outdated, and a cycle can make a later `Get` hang.)
+- While an `Untrack` was running, whatever the computation read in parallel was not tracked either. After
+  two that overlapped, the rest of it was not tracked at all. `Untrack` now has a scope of its own.
 - With every run of a reaction that depends on nodes of another factory, that factory kept about 100
   bytes per such node for good.
 - Memos that had been dropped stayed among the observers of their sources. If a memo creates others
@@ -182,8 +193,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   running.
 - A reaction took a source for unchanged if that had been cut short while the reaction was checking it,
   by `Cancel()` or because another map had failed. `Transition.Settled` completed although the
-  reaction was still showing the old value. It now faults, unless a memo in between still serves its
-  last good value.
+  reaction was still showing the old value. It now faults, but not if there is a memo in between, which
+  goes on serving its last good value.
 - A reaction missed a write if its clock (`AddTimeProvider`) refused the timer of the debounce, and all of
   them if the debounce was too long for a timer (over 49 days). It now runs without the debounce.
 - Debounced reaction updates no longer capture the scheduling thread's SynchronizationContext for their continuation, so creating a reaction (or setting a signal) on a UI thread no longer evaluates the dependency graph on that thread (#13)

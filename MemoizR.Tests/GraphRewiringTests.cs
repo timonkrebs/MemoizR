@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using MemoizR.StructuredConcurrency;
 using xRetry.v3;
 
 namespace MemoizR.Tests;
@@ -134,6 +135,38 @@ public class GraphRewiringTests
     {
         var dead = f.CreateMemoizR(async () => await v.Get() + 1);
         Assert.Equal(2, await dead.Get()); // wires v.Observers -> dead, then drops the only strong ref
+    }
+
+    // Whatever a computation has started inherits what we keep on its flow. If that named a node, a timer
+    // would keep it alive: the memo that has started it, or the map that this was computed for.
+    [Fact(Timeout = 10000)]
+    public async Task DroppedNodes_AreCollected_ThoughATimerOfThemGoesOn()
+    {
+        var timers = new List<Timer>();
+        var nodes = await CreateAndDropMapOverAMemoThatStartsATimer(timers);
+
+        await TestHelpers.WaitForConvergenceAsync(() =>
+        {
+            GC.Collect();
+            return nodes.All(node => !node.IsAlive);
+        });
+
+        Assert.All(nodes, node => Assert.False(node.IsAlive));
+        Assert.Single(timers);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<WeakReference[]> CreateAndDropMapOverAMemoThatStartsATimer(List<Timer> timers)
+    {
+        var f = new MemoFactory();
+        var memo = f.CreateMemoizR(async () =>
+        {
+            timers.Add(new Timer(_ => { }, null, Timeout.Infinite, Timeout.Infinite));
+            return 1;
+        });
+        var map = f.CreateConcurrentMap(async _ => await memo.Get());
+        await map.Get();
+        return [new(memo), new(map)];
     }
 
     private sealed record Boxed(int V); // record: value equality, distinct instances
