@@ -88,16 +88,25 @@ var source = f.CreateSignal(1);
 var copy = f.CreateMemoizR(async () => await source.Get());
 ```
 
-If the write is a real side effect, give it to an action. An action runs on its own flow and waits
-for the lock:
+If the write is a real side effect, give it to an action, which runs on its own flow. Await its
+`Completion` in the reaction: the reaction doesn't start its next run before this one has completed,
+so its writes stay in order. It can still skip values of the source in between:
 
 ```csharp after
 var source = f.CreateSignal(1);
 var copy = f.CreateSignal(1);
 var setCopy = f.CreateAction<int>((value, _) => copy.Set(value));
 
-var r = f.CreateReaction(source, value => { setCopy.Run(value); });
+var r = f.BuildReaction().CreateAdvancedReaction(async () =>
+{
+    var value = await source.Get();
+    await setCopy.Run(value).Completion;
+});
 ```
 
 `Task.Run(() => copy.Set(value))` is not a replacement for the action. The task inherits the flow of
 the computation, so if it starts before the computation has finished, its write throws as well.
+
+This advice is for the lock engine. With actors, an action started inside an actor memo still belongs
+to the evaluation, so `ActorSignal.Set` can throw there too. Return the value from the memo, and
+write it from the caller after `await memo.Get()`.

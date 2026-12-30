@@ -202,12 +202,13 @@ runtime analog of Swift's `Sendable` checking — validates this at node creatio
 ```cs
 var f = new MemoFactory("strict", MemoFactoryOptions.StrictSendableChecks);
 
-record Person(string Name, int Age);          // init-only members => Sendable
 var p = f.CreateSignal(new Person("Ada", 36)); // ok
 var xs = f.CreateSignal(ImmutableArray.Create(1, 2, 3)); // ok
 
 f.CreateSignal(new List<int>()); // throws: List<int> is not Sendable
                                  // (writable instance field '_items')
+
+record Person(string Name, int Age);          // init-only members => Sendable
 ```
 
 Types the structural check cannot prove (internally synchronized ones) can opt in with

@@ -93,6 +93,14 @@ public class DocumentationTests
         AnalyzerTestHarness.Compile(OpenNames, ToSource(ExamplesOf(file).Single(example => example.Line == line)));
     }
 
+    [Fact]
+    public void Example_WithAStatementAfterAType_IsRejected()
+    {
+        var example = new Example("example.md", 0, 1, "", "record Person;\nvar x = 1;");
+
+        Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => ToSource(example));
+    }
+
     [Theory]
     [MemberData(nameof(RuleIds))]
     public async Task Rule_IsDocumented_WithBeforeAndAfterExamples(string id)
@@ -143,10 +151,19 @@ public class DocumentationTests
     // body of a method, so that a type can stand between them.
     private static string ToSource(Example example)
     {
-        var members = CSharpSyntaxTree
+        var root = CSharpSyntaxTree
             .ParseText(example.Code, new CSharpParseOptions(LanguageVersion.Latest))
-            .GetCompilationUnitRoot()
-            .Members
+            .GetCompilationUnitRoot();
+
+        // Pasted into Program.cs, a statement after a type is error CS8803. Moving the types to
+        // the end of the class below would hide that.
+        var misplaced = root.Members
+            .SkipWhile(member => member is not BaseTypeDeclarationSyntax)
+            .OfType<GlobalStatementSyntax>()
+            .FirstOrDefault();
+        Assert.False(misplaced is not null, $"{example.File}:{example.Line}: a statement follows a type: {misplaced}");
+
+        var members = root.Members
             .ToLookup(member => member switch
             {
                 BaseTypeDeclarationSyntax => "type",
@@ -155,6 +172,7 @@ public class DocumentationTests
             });
 
         return $$"""
+            {{Lines(root.Usings)}}
             public class Example : OpenNames
             {
                 public async Task Run()
@@ -168,7 +186,9 @@ public class DocumentationTests
             """;
 
         // #line makes a compile error point at the line in the Markdown file.
-        string Text(string kind) => string.Concat(members[kind].Select(member =>
+        string Text(string kind) => Lines(members[kind]);
+
+        string Lines(IEnumerable<SyntaxNode> nodes) => string.Concat(nodes.Select(member =>
             $"\n#line {example.Line + member.SyntaxTree.GetLineSpan(member.FullSpan).StartLinePosition.Line} \"{example.File}\"\n{member.ToFullString()}"));
     }
 }
