@@ -4,11 +4,13 @@ namespace MemoizR;
 // context-AGNOSTIC, where the per-context scope machinery cannot be: each Context has a scope of
 // its own for a flow, and does not see that a computation of another one is capturing there. Two
 // guards need that: actor nodes reject the reads of any such computation, and lock-engine nodes
-// those of another context (Context.RejectReaderOfAnotherContext). Set and restored where a node
-// installs itself as scope.CurrentReaction (CaptureFrame); the children of a map, a reduction or a
-// race inherit it. Untrack needs no mirroring: the guards re-check CurrentReaction through the
-// ambient context, and Untrack nulls it. Costs one AsyncLocal set/restore pair per EVALUATION (which
-// already acquires async locks and resolves scopes); the Get fast paths never touch it.
+// those of another context (Context.RejectReaderOfAnotherContext). Set where a node installs itself
+// as scope.CurrentReaction (CaptureFrame); the children of a map, a reduction or a race inherit it.
+// Not set back, which would cost another ExecutionContext: the caller of the async method that evaluates
+// does not see it, and that method reads no nodes after the computation. Untrack needs no mirroring: the
+// guards re-check CurrentReaction through the ambient context, and Untrack nulls it. Costs one AsyncLocal
+// set per EVALUATION (which already acquires async locks and resolves scopes); the Get fast paths never
+// touch it.
 internal static class LockEngineFlow
 {
     internal static readonly AsyncLocal<LockEngineReader?> Reader = new();

@@ -51,7 +51,9 @@ public class MemoFactoryTests
         [
             async () => await s.Get(),
             other.CreateMemoizR(async () => await s.Get()).Get,
-            other.CreateConcurrentRace<int, int>(async () => await s.Get(), (_, v) => Task.FromResult(v)).Get
+            other.CreateConcurrentRace<int, int>(async () => await s.Get(), (_, v) => Task.FromResult(v)).Get,
+            // Once a memo of its own has been computed, the reader is the outer computation again.
+            async () => await f.CreateMemoizR(async () => 0).Get() + await s.Get()
         ];
 
         foreach (var read in sources)
