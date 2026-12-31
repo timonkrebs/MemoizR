@@ -92,6 +92,7 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
             {
                 Context.MarkStampCaptureUnverifiable(caller);
                 (caller as SignalHandlR)?.stateCell.RecordFault(this);
+                LockEngineFlow.TakeOver(ForeignRead);
                 throw;
             }
         });
@@ -158,6 +159,8 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
             State = CacheState.CacheDirty;
             lastRunFailed = true;
             Context.StartNotificationRound();
+            // Nobody gets our last value anyway, but whoever gets the error takes the exception over from there.
+            RefuseLastValue(frame.ForeignRead);
             throw;
         }
         finally

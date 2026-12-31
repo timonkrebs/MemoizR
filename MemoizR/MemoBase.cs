@@ -152,6 +152,7 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
                             // fallback is outdated.
                             Context.MarkStampCaptureUnverifiable(scope.CurrentReaction);
                             (scope.CurrentReaction as SignalHandlR)?.stateCell.RecordFault(this);
+                            LockEngineFlow.TakeOver(ForeignRead);
                             throw;
                         }
                     }
@@ -227,8 +228,8 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
         CommitCleanOrRenotify(token);
     }
 
-    // Whether there is a last good value. Only touched under the node mutex.
-    private bool hasGoodValue;
+    // Whether any evaluation ever committed a value. Only touched under the node mutex.
+    private bool hasComputedOnce;
 
     // What failed runs have read beyond our Sources, which stay those of our last value. We keep the
     // down-links to it (the capture has wired them), because the next write to it can be the one we
@@ -268,8 +269,8 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
             frame.EndComputation();
             var foreignRead = frame.ForeignRead;
             changed = Observers.Length > 0
-                && (!hasGoodValue || (foreignRead == null) != (ForeignRead == null) || !ValuesEqual(oldValue, newValue));
-            hasGoodValue = true;
+                && (!hasComputedOnce || (foreignRead == null) != (ForeignRead == null) || !ValuesEqual(oldValue, newValue));
+            hasComputedOnce = true;
             // Publish the value with the joined captured stamps in one box swap, then Clean
             // early so lock-free fast-path readers can serve the new value while the links are
             // rewired; the trailing commit below re-confirms after the diamond propagation.
@@ -292,8 +293,7 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
             // Memo_TransientException_DoesNotPoisonNode). Before ANY success there is no good
             // value -- a CacheCheck would let the next Get commit Clean over default(T) and
             // serve fabricated data forever -- so stay Dirty: every Get retries the computation
-            // and surfaces the error until one succeeds. After the read of a node of another context,
-            // the last one is no good either: no write of that would make us run again.
+            // and surfaces the error until one succeeds.
             //
             // What only earlier failed runs have read goes when this one has read something new, or a
             // memo that keeps failing on nodes of its own would collect them. Otherwise it stays:
@@ -303,8 +303,8 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
             {
                 ReplaceFailedReads(reads);
             }
-            hasGoodValue &= frame.ForeignRead == null;
-            FailEvaluation(token, hasGoodValue ? CacheState.CacheCheck : CacheState.CacheDirty);
+            FailEvaluation(token, hasComputedOnce ? CacheState.CacheCheck : CacheState.CacheDirty);
+            RefuseLastValue(frame.ForeignRead);
             throw;
         }
         finally

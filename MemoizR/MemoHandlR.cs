@@ -560,11 +560,24 @@ public abstract class MemoHandlR<T> : SignalHandlR
     {
         // A stamps-disabled context publishes the shared Unverifiable evidence: the capture is
         // always empty there, and sealing it would produce None -- an honest-looking "depends
-        // on nothing" claim no disabled context can actually make.
+        // on nothing" claim no disabled context can actually make. A value that a node of another
+        // context is behind gets the same, because the capture does not name that node.
         var previous = valueBox;
-        valueBox = new ValueBox(value, Context.StampsEnabled
+        valueBox = new ValueBox(value, Context.StampsEnabled && foreignRead == null
             ? StampEvidence.FromCapture(capture, winningBranch)
             : StampEvidence.UnverifiableEvidence, changed ? previous.Changes + 1 : previous.Changes, previous.Publications + 1, foreignRead);
+    }
+
+    // After a failed run. If that has read a node of another context (foreignRead), no write of the node makes
+    // us run again, so the last good value would stay for good. Nobody gets that any more, until a run
+    // succeeds.
+    internal void RefuseLastValue(ExceptionDispatchInfo? foreignRead)
+    {
+        if (foreignRead != null && ForeignRead == null)
+        {
+            PublishValueWithStamps(Value, StampCapture.Empty, changed: true, foreignRead: foreignRead);
+            MarkObserversDirty();
+        }
     }
 
     internal MemoHandlR(Context context) : base(context)

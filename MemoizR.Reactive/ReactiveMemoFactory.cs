@@ -63,7 +63,7 @@ public static class ReactiveMemoFactory
         // strict contract visible at the API boundary (and survives view-construction
         // refactors) -- the source need not come from a strict MemoizR creation at all.
         memoFactory.EnsureSendableIfStrict<T>();
-        // The view would refuse to read it. But if only a reaction does that, nobody gets the exception.
+        // A Get of the view would throw. But if only a reaction reads that, nobody gets the exception.
         if (ReactionBuilder.IsOfAnotherFactory(source, memoFactory))
         {
             throw new InvalidOperationException(

@@ -116,12 +116,16 @@ computation runs to its end all the same, because something can wait for the res
 child of a map, and is cached like any other. But its value carries an `InvalidOperationException` with the
 stack trace of the read. A computation that reads this value goes on as well, and passes the exception on
 with its own. Everybody else gets the exception instead of the value: a `Get` at the top level or in an
-action, and a reaction. (In a race, only what is read before it has a winner counts. And a read on a flow
-that does not inherit the `ExecutionContext` slips through.)
+action, and a reaction. (Only what is read before the computation is over counts, and in a race before it
+has a winner. So for a slow branch, and for work that nobody waits for, this can depend on the timing. And
+a read on a flow that does not inherit the `ExecutionContext` slips through.)
 
-If the computation fails after such a read, its reader gets that error, as always. But the last good value
-does not take its place: the node runs again with every `Get` until it succeeds, because no write would
-make it. (A computation that catches the error still keeps its fallback.)
+If the computation fails after such a read, its reader gets that error, as always. But from then on the
+exception takes the place of the last good value until the computation succeeds, because no write of the
+other node would make it run again. A computation that gets the error takes the exception over as well,
+even if it catches the error and returns a fallback, because that can be up to the other node, too. (A map
+or a reduction does not always get the error: if that comes from another one, it can be canceled instead,
+§10. Then it keeps its last good value, like after any other error.)
 
 Only a reaction can depend on nodes of another factory: `CreateReaction` names them, so it registers with
 them itself. What the body of an `AdvancedReaction` or the action of a `Reaction` reads there is a
@@ -260,7 +264,7 @@ stateDiagram-v2
     CacheCheck --> Evaluating : recompute needed (BeginEvaluation, NO gen++)
     CacheDirty --> Evaluating : recompute (BeginEvaluation, NO gen++)
     Evaluating --> CacheDirty : Stale mid-recompute (Invalidate, gen++) — or paused (Force, gen++), Execute threw (Fail, gen++)
-    Evaluating --> CacheCheck : recompute threw (Fail, gen++) — CacheDirty without a good value (§6.4) or on outdated inputs
+    Evaluating --> CacheCheck : recompute threw (Fail, gen++) — CacheDirty before the first success or on outdated inputs
     Evaluating --> CacheClean : TryCommitClean — ONLY if generation unchanged and no read replaced
     CacheCheck --> CacheClean : parent-check found no change — TryCommitClean, same condition
     CacheClean --> CacheClean : redundant commit (newer evaluation already committed)
@@ -274,7 +278,7 @@ Who writes the state, and under what:
 | Transition | API | Generation | Caller / lock context |
 |---|---|---|---|
 | escalate (Stale) | `Invalidate(s)` | **always `gen++`**, even when suppressed | `Set` cascade, renotify; under `Context.Lock` (§5), inside `gate` (and `staleLock` for reactions); straight to `CacheDirty` after a failed run (§6.4) |
-| diamond down-link | `InvalidateFromParent(s)` | **no bump** | a parent's `MarkObserversDirty` after recomputing to a changed value; the node's own parent scan, after certain faults of a parent (§6.4, §6.5) |
+| diamond down-link | `InvalidateFromParent(s)` | **no bump** | a parent's `MarkObserversDirty` after recomputing to a changed value, or once nobody gets its last good one any more (§1); the node's own parent scan, after certain faults of a parent (§6.5) |
 | begin pull | `BeginPull()` | snapshot returned, no bump | a memo's `UpdateIfNecessary`; observers may settle on the answer from here on (§6.3) |
 | begin recompute | `BeginEvaluation()` | snapshot returned, no bump | node's own `Update`, under mutex + ContextLock; starts the record of its reads (§6.5) |
 | unconditional set | `Force(s)` | `gen++` | constructor, pause path |
@@ -721,8 +725,9 @@ flowchart LR
   while propagating *down*: `Stale` cascades and `MarkObserversDirty` touch only monitors. So no mutex
   cycle exists as long as what the computations wait for is a DAG. That is more than the up-links in use:
   a memo that takes an untracked snapshot of itself or of something that reads it hangs, and so does one
-  that resumes a reaction which reads it. And there are two gaps even without that. Both end in a
-  deadlock, and whoever reads one of these nodes later hangs as well:
+  that resumes a reaction which reads it, or that reads itself through a node of another context which has
+  to be computed. And there are two gaps even without that. Both end in a deadlock, and whoever reads one
+  of these nodes later hangs as well:
   - *A dependency changes direction.* If `a` reads `b` or `b` reads `a`, depending on a signal, one flow
     can still be evaluating `b` on the old value of the signal, while another evaluates `a` on the new
     one. Each waits for the mutex of the other.
@@ -788,7 +793,10 @@ a `Set`.
 
 The exception/cancellation rule: any child fault cancels the
 whole resource group, the join is still awaited, and the faults are rethrown **aggregated**
-(`AggregateException`), never half-observed.
+(`AggregateException`), never half-observed. The group has the token of the context, so the fault also
+reaches whatever else is being computed there: another map or reduction ends with a
+`TaskCanceledException` if one of its functions has not started yet or looks at the token. Like after any
+other error, it then serves its last good value until the next write.
 
 `ConcurrentRace` opts out of the commit protocol: it recomputes on every `Get`, so a clobbered
 `Clean` can never produce a stale read — the simplest possible exemption from §6. All it keeps is

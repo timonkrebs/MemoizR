@@ -117,7 +117,10 @@ below follows from choosing the safe direction:
    - a **faulted tracked read** poisons the caller's capture before the exception propagates: a
      caller that catches the fault and publishes a fallback would otherwise publish evidence
      silently omitting a real control-flow dependency
-     (`CaughtFaultedDependency_MakesTheCallerUnverifiable`).
+     (`CaughtFaultedDependency_MakesTheCallerUnverifiable`);
+   - a **read of a node of another context** leaves nothing in the capture that speaks for that node
+     (`NodeThatIsRefused_AndAReactionThatCatchesTheRefusal_ClaimNoStamp`). Nobody gets such a value out
+     of the graph either (`docs/architecture/concurrency.md` §1).
    For mid-evaluation `Set`s the same write refused the Clean commit, so the next recompute
    publishes clean evidence. Consumers must treat `Unverifiable` (and absent) evidence as
    *cannot verify*, never as *trivially consistent*.
