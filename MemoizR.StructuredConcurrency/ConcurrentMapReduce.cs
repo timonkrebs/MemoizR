@@ -22,7 +22,7 @@ public sealed class ConcurrentMapReduce<T> : MemoBase<T>
     }
 
     // The reduce job's HandleSubscriptions wires the source/observer links from the accumulated
-    // child captures; letting MemoBase ALSO rewire from the shared scope's raw CurrentGets ran a
+    // child captures; letting MemoBase ALSO rewire from the raw CurrentGets of our own scope ran a
     // second, competing pass that overwrote the deduplicated Sources with arrival-ordered
     // duplicates and strip/re-added the very observer links the job just wrote (a Set landing in
     // that window was lost). One wiring path only -- same as ConcurrentMap.

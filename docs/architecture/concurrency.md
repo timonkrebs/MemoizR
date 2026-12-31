@@ -35,8 +35,8 @@ classDiagram
         ~stateCell_CacheStateCell
         ~UpdateSourceAndObserverLinks()
         ~MarkObserversDirty()
-        ~InvalidateAndPropagateAsync()
-        ~CommitCleanOrRenotifyAsync()
+        ~InvalidateAndPropagate()
+        ~CommitCleanOrRenotify()
     }
     class MemoHandlR~T~ {
         <<abstract>>
@@ -72,14 +72,15 @@ classDiagram
         <<abstract>>
         +Pause()
         +Resume()
-        ~Stale() schedules debounced update
+        ~Stale() asks for a debounced update
     }
     class Context {
         +ReactionScope per async flow
-        ~CreateNewScopeIfNeeded()
+        ~GetOrCreateScope()
         ~ForceNewScope()
         ~CleanScope()
         ~CheckDependenciesTheSame()
+        ~Mark() a write as one step
     }
     class ReactionScope {
         ~CurrentReaction volatile
@@ -107,7 +108,26 @@ lazily). Both arrays are only ever **swapped wholesale** — never mutated in pl
 makes their lock-free reads safe (§4, discipline 3).
 
 A `MemoFactory` owns one `Context`; factories constructed with the same context key share a
-`Context` through a static weak map, so independent factories are fully isolated by default.
+`Context` through a static weak map, so independent factories are isolated by default. A node looks
+for its reader in the scope of its *own* context, so it could never tell a computation of another one
+about a change. So nobody may take the value of a memo, map, reduction or race that reads such a node out
+of the graph (`Context.CheckReader`), unless the read is wrapped in `Untrack` of the reader's factory. The
+computation runs to its end all the same, because something can wait for the rest of it, like another
+child of a map, and is cached like any other. But its value carries an `InvalidOperationException` with the
+stack trace of the read. A computation that reads this value goes on as well, and passes the exception on
+with its own. Everybody else gets the exception instead of the value: a `Get` at the top level or in an
+action, and a reaction. (Only what is read before the computation is over counts, and in a race before it
+has a winner. So for a slow branch, and for work that nobody waits for, this can depend on the timing. And
+a read on a flow that does not inherit the `ExecutionContext` slips through.)
+
+A run that fails has no value that could carry the exception. So everything goes on as after any other
+error: the reader gets that error, a cached node serves its last good value until the next write, and a
+computation that catches the error keeps its fallback. A write to the other node replaces neither of them.
+
+Only a reaction can depend on nodes of another factory: `CreateReaction` names them, so it registers with
+them itself. What the body of an `AdvancedReaction` or the action of a `Reaction` reads there is a
+snapshot, taken as in an `Untrack` (§2). (On the scope of the reaction, a memo of that factory that it is
+computing in parallel would take it for a source of its own.)
 
 ---
 
@@ -117,19 +137,45 @@ Concurrency in MemoizR is organized around **async flows**, not threads. A flow 
 continuations descending from one logical operation; work hops threads freely across `await`.
 Flow identity is carried by `AsyncLocal<double>` keys:
 
-- `Context.CreateNewScopeIfNeeded()` pins a scope to the current flow if it has none and reports
-  whether it created one — **only the creator cleans up** (`CleanScope`), because a flow can be
-  shared by an enclosing evaluation whose scope must survive nested calls (e.g. `Resume()` inside
-  a memo's fn).
+- `Context.GetOrCreateScope()` pins a scope to the current flow if it has none, so a nested `Get` shares
+  that of the computation around it.
 - `Context.ForceNewScope()` unconditionally mints a fresh scope — used by structured-concurrency
-  children that must *not* share their parent's dependency capture (§8).
+  children that must *not* share their parent's dependency capture (§10), and by every update of a
+  reaction. That includes one that a computation resumes: the reaction is no part of that, and can write
+  what it could write at the top level. **Only the creator cleans up** (`CleanScope`).
+- `Context.ForgetScope()` leaves the flow without one — used by the body of an action, which is no part
+  of the evaluation that has started it and can read in parallel.
+- `Untrack` leaves the flow of its body without one, too (`Context.LeaveScope`): whatever that reads gets
+  a scope of its own, as at the top level, and what the computation reads meanwhile stays tracked. But
+  the body is still inside the computation. Until that is over, a scope that a read or a write creates in
+  there gets its `ContextLock`, so a `Set` throws if the signal belongs to the same context (§8). That
+  also holds in a memo of another context that the body reads, and in the body of an `Untrack` of that:
+  a flow remembers the locks of all the scopes that it has left. (`Untrack` changes nothing if a
+  computation of another context calls it: that needs its scope for its own reads, and what it reads of
+  this context is not tracked anyway, §1.)
+- What a computation has started can go on after it, with the key of the scope still on its flow. From
+  then on, every read there forgets the scope (`Context.CheckReader`), even if another computation around
+  it is still running: of two memos that are computed in parallel, one would take the other for a source.
+  So a computation that waits for what an inner one has left behind does not hear of a change to what that
+  reads. (A write keeps the scope, and throws while a computation around it is still running there. It can
+  go through in an `Untrack`, or in a memo of another context that is read there.) An `async` lambda in
+  `CreateReaction` is left behind, too: what it reads after the first `await` that has to wait is no part
+  of the reaction. (A `Set` there still throws until the update has ended.)
+- Until the computation is over, the reads of such work are like any other parallel reads of it (§9). And
+  a memo that it has begun to read by then shares its scope: if the computation is a memo, race or
+  reaction and ends first, that memo loses its sources and stays outdated for every reader. A reaction can
+  lose some of its own, too. The usual case is an `async` lambda in `CreateReaction` that begins with
+  `await memo.Get()`, if the memo has to wait for something. (On the thread pool, the rest of a lambda can
+  even go on before the action has returned, if rarely.) Name the memo as a dependency instead, or use
+  `CreateAdvancedReaction`, which waits for its body.
 - The `Context.ReactionScope` getter is **lock-free**: it resolves the current flow's scope from
   a `ConcurrentDictionary` of weak references (resurrecting a collected scope atomically via a
   `GetOrAdd`/`TryUpdate` loop); a flow with no pinned key gets a throwaway scope per access.
   `Context.Lock` is *not* involved — nothing may assume scope resolution is serialized with
   `CheckDependenciesTheSame`. Because entries are only weakly held, every evaluation keeps its
   scope in a strong local (with `GC.KeepAlive`) for as long as it relies on the scope's — and
-  thus its `ContextLock`'s — identity.
+  thus its `ContextLock`'s — identity. The key of a flow is the same for all contexts, but each one
+  registers its own scope under it.
 
 Each `ReactionScope` carries the flow's **dependency-capture state** (`CurrentReaction`,
 `CurrentGets`, `CurrentGetsIndex`) and the flow's **`ContextLock`**. The lock being *per-flow* is
@@ -168,7 +214,7 @@ shared state correct anyway.
 
 | # | Mechanism | Protects | Held across `await`? | Where |
 |---|-----------|----------|----------------------|-------|
-| 1 | `System.Threading.Lock` monitors | short synchronous critical sections | no (compiler-enforced) | `Context.Lock`, `SignalHandlR.Lock` (interface array setters), `CacheStateCell.gate`, `StructuredJobBase.Lock`, `Signal.Lock`, `lock(this)` in `ReactionBase.Stale` |
+| 1 | `System.Threading.Lock` monitors | short synchronous critical sections | no (compiler-enforced) | `Context.Lock` (dependency capture, and a whole write: §5), `SignalHandlR.Lock` (interface array setters), `CacheStateCell.gate`, `OwnedStructuredJob.Lock`, `Signal.Lock`, `ReactionBase.staleLock` |
 | 2 | Nito `AsyncLock` (`mutex`, one per node) | "at most one evaluation of *this node* at a time" | yes | every node's `Get`/`IMemoizR.UpdateIfNecessary`; reactions' debounced update and `Resume` |
 | 3 | `AsyncAsymmetricLock` (`ContextLock`, one per flow) | graph evaluation *within* a flow; write/read asymmetry | yes | `Set` (exclusive), `Get`/recompute (upgradeable) |
 | 4 | `volatile` + immutable `ValueBox` | the lock-free `Get` fast path | n/a (lock-free) | `CacheStateCell.state`, `ReactionScope.CurrentReaction/CurrentGets/CurrentGetsIndex`, `MemoHandlR<T>.valueBox` |
@@ -180,11 +226,10 @@ lock-free read path (4) and an optimistic commit protocol (5) for the state no s
 Every shared field must be safe under exactly **one** publication discipline (ADR 0002):
 
 1. **One consistent monitor** — all reads and writes under the same lock (`locksHeld`,
-   `Context`'s scope dictionary, `CacheStateCell` transitions under `gate`).
+   `CacheStateCell` transitions under `gate`).
 2. **`volatile`** — for fields read on paths no single monitor covers (the fast path, and
-   `CurrentGets`/`CurrentGetsIndex`, which are written under `Context.Lock` but read under the
-   job `Lock` by `StructuredReduceJob`'s parallel children — two different monitors, no
-   happens-before edge without `volatile`).
+   `CurrentGets`/`CurrentGetsIndex`, which are used under `Context.Lock`, under the `Lock` of a
+   structured job or under none — no common monitor, no happens-before edge without `volatile`).
 3. **A coarser happens-before barrier** — the fork/join (`await Task.WhenAll`) for job results;
    whole-array swaps + per-flow serialization for `Sources`/`Observers`.
 
@@ -229,14 +274,14 @@ Who writes the state, and under what:
 
 | Transition | API | Generation | Caller / lock context |
 |---|---|---|---|
-| escalate (Stale) | `Invalidate(s)` | **always `gen++`**, even when suppressed | `Set` cascade, renotify; inside `gate` (and `lock(this)` for reactions); straight to `CacheDirty` after a failed run (§6.4) |
-| diamond down-link | `InvalidateFromParent(s)` | **no bump** | a parent's `MarkObserversDirty` after recomputing to a changed value |
+| escalate (Stale) | `Invalidate(s)` | **always `gen++`**, even when suppressed | `Set` cascade, renotify; under `Context.Lock` (§5), inside `gate` (and `staleLock` for reactions); straight to `CacheDirty` after a failed run (§6.4) |
+| diamond down-link | `InvalidateFromParent(s)` | **no bump** | a parent's `MarkObserversDirty` after recomputing to a changed value; the node's own parent scan, after certain faults of a parent (§6.5) |
 | begin pull | `BeginPull()` | snapshot returned, no bump | a memo's `UpdateIfNecessary`; observers may settle on the answer from here on (§6.3) |
 | begin recompute | `BeginEvaluation()` | snapshot returned, no bump | node's own `Update`, under mutex + ContextLock; starts the record of its reads (§6.5) |
 | unconditional set | `Force(s)` | `gen++` | constructor, pause path |
 | failed recompute | `Fail(token, s)` | `gen++` | catch paths; `CacheDirty` instead of `s` if the inputs are outdated (§6.5) |
 | commit | `TryCommitClean(token)` | commits iff `gen == token`; stays dirty if a parent replaced a value the evaluation read (§6.5) | end of `Update` / `UpdateIfNecessary` |
-| commit + recover | `CommitCleanOrRenotifyAsync(token)` | on refusal, re-propagates `Stale(CacheCheck)` to observers | final commits of cached nodes |
+| commit + recover | `CommitCleanOrRenotify(token)` | on refusal, re-propagates `Stale(CacheCheck)` to observers | final commits of cached nodes |
 
 The current state is exposed through a single `volatile` read so the fast path never takes the
 gate; only writers do.
@@ -245,10 +290,11 @@ gate; only writers do.
 
 ## 5. The write path: `Set` and the invalidation cascade
 
-`Signal.Set` takes its flow's `ContextLock` **exclusively**, swaps the value (one `ValueBox`
-allocation — an atomic, tear-free publish), and pushes a `Stale` cascade through the observer
-down-links: `CacheDirty` to direct observers, decaying to `CacheCheck` for everything deeper
-(deeper nodes only know a parent *might* have changed).
+`Signal.Set` takes its flow's `ContextLock` **exclusively** and does the write as **one step** under
+`Context.Lock` (`Context.Mark`): it swaps the value (one `ValueBox` allocation — an atomic, tear-free
+publish) and pushes a `Stale` cascade through the observer down-links: `CacheDirty` to direct
+observers, decaying to `CacheCheck` for everything deeper (deeper nodes only know a parent *might*
+have changed). Only then does it start the reactions it has reached.
 
 ```mermaid
 sequenceDiagram
@@ -262,32 +308,64 @@ sequenceDiagram
     W->>S: Set(v)
     activate S
     Note over S: ContextLock(writer flow).Exclusive
-    S->>S: Value = new ValueBox(v)  (volatile publish)
-    S->>P: Stale(CacheDirty)
-    activate P
-    Note over P: Invalidate: gen++, state↑Dirty
-    P->>C: Stale(CacheCheck)
-    activate C
-    Note over C: Invalidate: gen++, state↑Check
-    C->>R: Stale(CacheCheck)
-    activate R
-    Note over R: Invalidate (gen++), cancel debounce cts,<br/>schedule RunDebouncedUpdateAsync
-    deactivate R
-    deactivate C
-    deactivate P
+    rect rgb(225, 245, 225)
+        Note over S,R: lock (Context.Lock) — no captured read, no other write gets in between
+        S->>S: Value = new ValueBox(v)  (volatile publish)
+        S->>P: Stale(CacheDirty)
+        activate P
+        Note over P: Invalidate: gen++, state↑Dirty
+        P->>C: Stale(CacheCheck)
+        activate C
+        Note over C: Invalidate: gen++, state↑Check
+        C->>R: Stale(CacheCheck)
+        activate R
+        Note over R: Invalidate (gen++), ask for an update<br/>unless one is waiting already
+        deactivate R
+        deactivate C
+        deactivate P
+    end
+    S--)R: RunDebouncedUpdateAsync
     deactivate S
     Note over P,C: cascade STOPS at any node whose observers were<br/>already told since its value was last asked for —<br/>but the generation is bumped regardless (§6.3)
 ```
 
-Two cascade properties matter later:
+Three properties matter later:
 
+- **One step**: dependencies are captured under `Context.Lock` as well. So a tracked read of a signal or
+  a clean memo either gets the old value and its reader is marked afterwards, or it gets the new one in
+  a graph that has been marked already. A second write waits, so where its cascade stops, everybody
+  further down does know, and whoever has awaited a `Set` reads its value. And a graph that is rewired
+  meanwhile cannot lead the write past anybody, because a computation gets its new links (§6.4) before
+  it gives up an old one. No user code runs under this lock. `Equals`, the function of a relative
+  `Set` and the comparison of a memo come before it. After it, and after the lock of the signal, come
+  the timers and the updates of the reactions and their registration with a transition, which can
+  complete `Settled`.
 - **Early termination**: if a node is already at least as dirty *and* its observers were notified
   since somebody last asked for its value (and since a run last failed), propagation stops there.
   This is the termination guarantee (no exponential re-walks of diamond-heavy DAGs) — and it is
   exactly what creates the suppressed-notification window that §6.3 closes. Why the first condition
-  alone is not enough is part 3 of the same section.
-- **Reactions are push targets**: their `Stale` always (re)schedules the debounced update; the
-  state cell decides later whether the update actually needs to execute.
+  alone is not enough is part 3 of the same section. A write inside a transition
+  ([ADR 0007](../adr/0007-transitions-pending-and-optimistic-state.md)) must reach every reaction, so
+  it does not stop there. It passes every node it reaches for the first time (`Cascade.HasToPass`), and
+  once more only if `Dirty` comes after `Check` or if a run has failed in between (§6.3).
+- **Reactions are push targets**: their `Stale` asks for a debounced update, unless one is still
+  waiting for its turn (§11); the state cell decides later whether the update actually needs to
+  execute.
+
+Two things are not part of that step. An evaluation that is under way when a write comes can have read
+some of its sources before it and read the others afterwards. It has been marked, so its commit is
+refused (§6.2) and it runs again. But the `Get` that ran it returns what it came to, and a reaction
+shows it until the next run. And a plain `Get`, outside of a computation, takes no lock (§7): while a
+write is marking the graph, a memo can still return its old value right after the signal has returned
+the new one. That cannot happen in a memo that reads both, but it can if `CreateReaction` gets both as
+dependencies. It reads them without a lock, too (`ReactionBuilder.EvaluateOnOwnScopeAsync`), but only
+after the reaction has registered with them, so it runs again.
+
+The step has a price: while a write is marking the graph, no other write of the context gets on, and no
+computation that reads. And the lock is not fair. If a flow writes in a loop to a signal that hundreds of
+memos read, the others hardly get it, unless the loop pauses for about as long as the marking takes.
+
+Regression tests: `AtomicWriteTests`.
 
 ---
 
@@ -379,8 +457,8 @@ adjacent writes keep `p`'s value identical — the diamond down-link cannot mask
 **Part 2 — renotify on refused commit.** Bumping the suppressed node protects *that node*, but
 its **observers** may have committed Clean against its pre-invalidation value inside the same
 window (their own cascade notification was suppressed one level up). So when a *final* commit is
-refused, `CommitCleanOrRenotifyAsync` re-propagates `Stale(CacheCheck)` to observers — which for
-a reaction also reschedules its debounce:
+refused, `CommitCleanOrRenotify` re-propagates `Stale(CacheCheck)` to observers — a reaction
+then asks for another update, unless one is waiting already (§11):
 
 ```mermaid
 flowchart TD
@@ -388,7 +466,7 @@ flowchart TD
     A -->|gen ≠ token| C{"state already CacheClean?"}
     C -->|yes| D["a newer evaluation committed —<br/>observers are consistent, done"]
     C -->|no| E["re-propagate Stale(CacheCheck)<br/>to all observers"]
-    E --> F["observer memos: gen++, recheck on next Get<br/>observer reactions: debounce rescheduled"]
+    E --> F["observer memos: gen++, recheck on next Get<br/>observer reactions: ask for an update<br/>unless one is waiting"]
     style E fill:#e1f5e1,stroke:#2e7d32
 ```
 
@@ -399,10 +477,8 @@ have not been told since their last pull, and telling them is what ends that.
 **Part 3 — stop only where the observers were told.** Early termination used to look at the node's
 own state: already this dirty, so its observers must know. Two paths break that inference:
 
-- A parent recomputed for somebody *else* marks the node dirty silently (§6.5). The cascade is not
-  atomic, so another flow can do that after it reached the parent and before it reaches the node,
-  where it then stopped. A map, reduce or race gets such marks without any concurrency, because it
-  stays subscribed to sources it no longer reads.
+- A parent recomputed for somebody *else* marks the node dirty silently (§6.5). A map, reduce or race
+  gets such marks without any concurrency, because it stays subscribed to sources it no longer reads.
 - A pull can end without a commit. Below a faulted parent a node serves its last good value and
   stays `CacheCheck`, and a caller can catch the exception and use a fallback. The observer that
   asked commits Clean, the node it asked stays dirty. This needs no concurrency: a single fault
@@ -484,9 +560,10 @@ but leaves the generation alone, and `c`'s commit (which transitions the absorbe
 `Clean`) succeeds.
 
 Absorbing the mark is only right if the evaluation has the value it announces. The parent can just
-as well be recomputed by *another* flow, after the cascade reached `a` and before it reaches `c`.
-If `c` had read the old value by then, absorbing would lose the write: the cascade that follows only
-brings `CacheCheck`, the parent scan finds a Clean `a`, and `c` keeps the outdated result for good.
+as well be recomputed by *another* flow. With a write behind it that does no harm: the write has
+marked `c`, too, before anybody could work with the new value (§5), and that has bumped `c`'s
+generation. But a parent also gets a new value when it recovers from a fault, or when it reads a race
+again. If `c` had read the old value by then, absorbing would make it keep an outdated result for good.
 
 The generation cannot tell the two apart, because the mark leaves it alone. The reads can: a node
 publishes with its value how often it has changed under observers (`ValueChanges`), every read of a
@@ -501,16 +578,14 @@ nobody. So the evaluation also records which source it got a fault from and how 
 has published by then (`RecordFault`), and this record outlives the commit: the parent scan consults
 it as well. Only the node that got the fault is affected. To every other observer an equal value
 remains no change. The first value a node ever publishes marks its observers in any case, `default(T)`
-included: whoever has settled before it did so on a fault.
+included: whoever has settled before it did so on a fault. The same goes for a value that a node of another
+factory is behind (§1) if that did not hold for the last one, and the other way round.
 
 A commit on outdated inputs still counts, so whoever waits for the evaluation is released, and it is
-not treated like a refused one (§6.3) because there is nothing to announce. The write behind the new
-value has not reached `c` yet, or the generation would have changed. Its cascade still comes by,
-finds that `c`'s observers have not been told since the commit, and tells them (or re-runs `c` if it
-is a reaction). Only a parent that recovers from a fault, or a race that a parent scan finds changed,
-replaces a value without a write. Then no cascade follows: a memo that got the mark recomputes on its
-next `Get`, a reaction leaves it at what it acted on, and whoever is further down hears of it once
-that memo is read, or with the next write.
+not treated like a refused one (§6.3) because there is nothing to announce: a write would have changed
+the generation. No cascade follows, either. A memo that got the mark recomputes on its next `Get`, a
+reaction leaves it at what it acted on, and whoever is further down hears of it once that memo is
+read, or with the next write.
 
 The values of two kinds of source are not recorded: signals, whose `Set` reaches every direct
 observer with a bump, and races, which pass every invalidation on as `CacheDirty`, so that no parent
@@ -539,8 +614,8 @@ flowchart TD
     L --> T["CheckDependenciesTheSame (dependency capture)"]
     T --> R{"State == CacheClean now?<br/>(someone else evaluated while we waited)"}
     R -->|yes| V2["return Value"]
-    R -->|no| U["UpdateIfNecessary():<br/>CacheCheck → scan parents<br/>CacheDirty → recompute (§6)"]
-    U --> V3["return Value"]
+    R -->|no| UP["UpdateIfNecessary():<br/>CacheCheck → scan parents<br/>CacheDirty → recompute (§6)"]
+    UP --> V3["return Value"]
     style V fill:#e1f5e1,stroke:#2e7d32
 ```
 
@@ -570,7 +645,8 @@ sequenceDiagram
 - **Point-in-time, not stale:** a writer may dirty the memo immediately *after* the read — that
   read simply linearizes before the write, which is correct. A caller that needs its own prior
   `Set` observed already has a program-order/`await` edge to it, which makes the dirty state
-  visible and routes the read onto the locked path.
+  visible and routes the read onto the locked path. (That takes a write that is one step, §5: `Set`
+  returns only once everybody is marked, by this write or by the one before.)
 - The cost is one small allocation per `Value` **write** (including `Signal.Set` — an accepted
   trade-off recorded in ADR 0001), and zero allocation on reads.
 
@@ -628,24 +704,41 @@ the ContextLock's job is intra-flow serialization plus the write/read asymmetry 
 
 ## 9. Lock ordering and deadlock freedom
 
-Every path acquires locks in the same global order, and the acquisition graph is acyclic:
+Every path acquires locks in the same global order:
 
 ```mermaid
 flowchart LR
     NM["node mutex<br/>(child node first)"] --> CL["ContextLock<br/>(own flow; reentrant)"]
     CL --> PM["parent node mutex<br/>(via source.UpdateIfNecessary)"]
     PM --> CL2["ContextLock<br/>(same flow — reentrant grant)"]
-    CL2 --> GATE["CacheStateCell.gate /<br/>lock(this) / SignalHandlR.Lock<br/>(leaf monitors, never await inside)"]
+    CL2 --> SL["Signal.Lock<br/>(Set only)"]
+    SL --> CTX["Context.Lock"]
+    CTX --> ST["staleLock"]
+    ST --> GATE["CacheStateCell.gate"]
+    CTX --> LEAF["SignalHandlR.Lock /<br/>PendingPublisher.gate"]
 ```
 
-- **Mutex order is child → parent**, following `Sources` up-links. The graph of up-links is a
-  DAG (a cycle in it would already be a logical cycle in the user's graph), and *nothing*
-  acquires a mutex while propagating *down*: `Stale` cascades and `MarkObserversDirty` touch
-  only leaf monitors. So no mutex cycle exists.
+- **Mutex order is child → parent**, following `Sources` up-links, and *nothing* acquires a mutex
+  while propagating *down*: `Stale` cascades and `MarkObserversDirty` touch only monitors. So no mutex
+  cycle exists as long as what the computations wait for is a DAG. That is more than the up-links in use:
+  a memo that takes an untracked snapshot of itself or of something that reads it hangs, and so does one
+  that resumes a reaction which reads it, or that reads itself through a node of another context which has
+  to be computed. And there are two gaps even without that. Both end in a deadlock, and whoever reads one
+  of these nodes later hangs as well:
+  - *A dependency changes direction.* If `a` reads `b` or `b` reads `a`, depending on a signal, one flow
+    can still be evaluating `b` on the old value of the signal, while another evaluates `a` on the new
+    one. Each waits for the mutex of the other.
+  - *A computation reads in parallel* (`Task.WhenAll`, the branches of a `ConcurrentRace`, work that it
+    does not wait for). These reads share one capture (§10), so a memo that one of them is computing can
+    take what another reads for its own source. That can leave a cycle of up-links that is not in the
+    user's graph, and a later parent scan along it waits for a mutex that its own flow holds.
 - **ContextLock acquisitions within one flow are reentrant** and therefore never self-block;
   cross-flow acquisitions target different lock instances entirely.
-- **Leaf monitors never wrap an `await`** (the compiler rejects `await` under `lock`), so they
+- **Monitors never wrap an `await`** (the compiler rejects `await` under `lock`), so they
   cannot participate in any cross-task cycle.
+- **Whoever holds a `Context.Lock` takes no second one.** A write can reach a reaction of another
+  context (§1). If that needed the lock of the reaction's context, two such writes could wait for each
+  other. The reaction enters its evaluation scope when its update starts, which is after the write.
 - The reaction mutex (§11) is acquired *before* the ContextLock, the same order as `Get`.
 
 ---
@@ -679,19 +772,28 @@ sequenceDiagram
     U->>U: dispose resource group (finally)
 ```
 
-The two jobs differ in one crucial way:
+Every child runs on a scope of its own (`ForceNewScope()`), so each has a capture of its own. On a
+shared one, a memo that one child is computing would take what the others read meanwhile for its own
+sources (`ConcurrentMapReduce_KeepsWhatAChildReads_WhileAnotherOneComputesAMemo`). The two jobs differ
+in the lock:
 
 | | `StructuredResultsJob` (ConcurrentMap) | `StructuredReduceJob` (ConcurrentMapReduce) |
 |---|---|---|
-| child scope | `ForceNewScope()` per child — isolated capture | **shares the parent flow's scope** |
+| `ContextLock` of a child | its own | **that of the parent flow** |
 | result | `ConcurrentDictionary.TryAdd` (index-keyed, order preserved) | folded under the job `Lock` |
-| consequence | children's `ContextLock` acquisitions are independent | children acquire the *parent's* ContextLock **reentrantly and concurrently** (same scope key flowed into every cold task) — the lock serializes nothing between them |
+| consequence | children's `ContextLock` acquisitions are independent | children acquire the *parent's* ContextLock **reentrantly and concurrently** — the lock serializes nothing between them, but a `Set` in a child throws (§8), if the signal belongs to the same context |
 
-That last cell is why `CurrentGets`/`CurrentGetsIndex` are `volatile` (§3, discipline 2): the
-ReduceJob's parallel children write capture state under `Context.Lock` and read it under the job
-`Lock` — two different monitors. The exception/cancellation rule: any child fault cancels the
+What a child has started but not awaited stays on the scope of that child. So until the run is over,
+everything it reads still subscribes the map or the reduction, which costs needless runs. And only the
+registry still holds that scope, weakly: in a reduction, a garbage collection then ends the guard against
+a `Set`.
+
+The exception/cancellation rule: any child fault cancels the
 whole resource group, the join is still awaited, and the faults are rethrown **aggregated**
-(`AggregateException`), never half-observed.
+(`AggregateException`), never half-observed. The group has the token of the context, so the fault also
+reaches whatever else is being computed there: another map or reduction ends with an
+`OperationCanceledException` if one of its functions has not started yet or looks at the token. Like after
+any other error, it then serves its last good value until the next write.
 
 `ConcurrentRace` opts out of the commit protocol: it recomputes on every `Get`, so a clobbered
 `Clean` can never produce a stale read — the simplest possible exemption from §6. All it keeps is
@@ -714,13 +816,14 @@ sequenceDiagram
 
     W->>R: Stale(CacheDirty)
     activate R
-    Note over R: lock(this): Invalidate (gen++),<br/>cancel previous debounce cts, new cts
-    R--)D: fire-and-forget RunDebouncedUpdateAsync(debounce, ct)
+    Note over R: lock(staleLock): Invalidate (gen++),<br/>ask for an update unless one is waiting
     deactivate R
-    Note over D: Task.Delay(debounce, TimeProvider, ct) — a NEWER<br/>Stale cancels superseded updates entirely
-    D->>D: CreateNewScopeIfNeeded (clean up only if created)
+    W--)D: once the graph is marked (§5):<br/>fire-and-forget RunDebouncedUpdateAsync(debounce)
+    Note over D: Task.Delay(debounce, TimeProvider, disposal)
+    D->>D: ForceNewScope (its own, never that of the writer)
     D->>D: mutex.LockAsync  ⟵ serializes vs Resume() and<br/>other in-flight debounced updates of THIS reaction
     D->>D: ContextLock.Upgradeable (own flow)
+    Note over D: its turn: every Stale until here<br/>relies on this update
     D->>D: UpdateIfNecessary: Clean? → no-op (coalesced)
     alt executor supplied (AddExecutor / AddSynchronizationContext)
         D->>SC: Enqueue(Execute)
@@ -734,31 +837,39 @@ sequenceDiagram
 
 Design points, each pinned by a test:
 
-- **Coalescing**: rapid `Set`s inside the debounce window cancel each other's pending updates;
-  exactly one Execute runs with the final value (`DebounceCoalescesRapidUpdates`).
+- **Coalescing**: the first `Set` opens the debounce window, and the ones inside it rely on the update
+  that is waiting already; exactly one Execute runs with the final value
+  (`DebounceCoalescesRapidUpdates`), in the `ExecutionContext` of the first one. They do not extend the
+  window, or a steady stream of writes would
+  put the reaction off for good
+  (`Reaction_DuringASeriesOfWrites_RunsOnceTheDebounceOfTheFirstOneIsOver`). An update that has to
+  wait for an earlier run stands for everything that is written meanwhile, so there is never more than
+  one behind it (`Reaction_DuringALongRun_IsScheduledOnlyOnceMore`).
 - **Injectable clock**: the debounce delay runs on a `TimeProvider` — registered factory-wide
   via `AddTimeProvider` or per builder, defaulting to `TimeProvider.System` — so tests drive
   the window with a `FakeTimeProvider` instead of racing wall-clock time. The eager initial
   run's zero delay completes without the clock advancing on any provider
-  (`Reaction_FactoryFakeTimeProvider_DebounceElapsesOnlyWhenAdvanced`).
-- **Per-node mutex**: two debounced updates inherit *different* flows' ContextLocks, which order
+  (`Reaction_FactoryFakeTimeProvider_DebounceElapsesOnlyWhenAdvanced`). An update that gets no timer
+  does without the debounce (`Reaction_WhoseTimerFails_ShowsTheWritesAnyway`).
+- **Per-node mutex**: two debounced updates run on scopes of their own, so their ContextLocks order
   nothing between them, and the generation guard protects only the `State` commit — not the
   ordering of `Execute`'s side effects. The node mutex is what prevents a stale in-flight
   `Execute` from applying its effects after a newer one finished
   (`Reaction_ExecutionsNeverOverlap_UnderConcurrentSets`).
 - **Pause/Resume**: `isPaused` is a `volatile bool` checked twice in `Update` (before and after
   `BeginEvaluation`, because it can flip between them); a paused update parks the state at
-  `Dirty`. `Resume` runs the pending update inline under mutex + ContextLock and cleans up only
-  a scope it created — calling it from inside an active evaluation must not destroy the
-  enclosing flow's scope (`Reaction_ResumeInsideActiveEvaluation_DoesNotDestroyEnclosingScope`).
+  `Dirty`. `Resume` runs the pending update inline under mutex + ContextLock, on a scope of its own: a
+  computation that calls it keeps its scope
+  (`Reaction_ResumeInsideActiveEvaluation_DoesNotDestroyEnclosingScope`), and what it reads meanwhile does
+  not get mixed up with what the reaction reads (`Memo_ReadingWhileItResumesAReaction_KeepsItsSource`).
 - **Executor marshalling**: `Execute` is enqueued to the supplied `IExecutor` (a UI
   `SynchronizationContext` wrapped by `AddSynchronizationContext`, a `DedicatedThreadExecutor`,
   or a custom seat — the SE-0392 analog, [ADR 0005](../adr/0005-custom-executors.md)); its
   completion TCS uses `RunContinuationsAsynchronously` so commit/cleanup never runs inside the
   executor's slot, and the callback completes the TCS **exactly once** — a `SetResult` after
   `SetException` would escape the `async void` and crash the process
-  (`Reaction_ExecuteThrowsUnderSynchronizationContext_FaultsResumeWithoutCrashingContext`).
-- **Error semantics**: a throwing `Execute` re-marks the reaction `Dirty` (`Force`) and the
+  (`Reaction_ActionThrowsUnderSynchronizationContext_FaultsResumeWithoutCrashingContext`).
+- **Error semantics**: a throwing `Execute` re-marks the reaction `Dirty` (`Fail`) and the
   exception propagates to `Resume` callers / is swallowed by the fire-and-forget debounce; the
   next `Set` retriggers normally.
 
@@ -769,18 +880,19 @@ Design points, each pinned by a test:
 | # | Invariant | Enforced by | Guarded by (tests) |
 |---|---|---|---|
 | I1 | At most one evaluation of a node at a time | node `mutex` | overlap gauge, lock stress |
-| I2 | A committed `Clean` reflects every invalidation that preceded it, a parent's silent mark included (after a failed recompute: the last good value) | generation snapshot/commit (§6.2), recorded reads (§6.5) | `Memo_StaleDuringRecompute…`, `LostInvalidationTests`, Coyote |
+| I2 | A committed `Clean` reflects every invalidation that preceded it, a parent's silent mark included (after a failed recompute: the last good value) | generation snapshot/commit (§6.2), recorded reads (§6.5) | `Memo_StaleDuringRecompute…`, `LostInvalidationTests`, `RandomGraphTests`, Coyote |
 | I3 | A suppressed `Stale` still blocks racing commits | unconditional `gen++` (§6.3) | `Memo_SuppressedStaleDuringParentCheck…` |
 | I4 | Neither a refused commit nor a stopped cascade can strand a descendant Clean-but-stale | renotify, `notifiedInRound` (§6.3) | chain stress, `LostInvalidationTests`, Coyote |
 | I5 | Same-flow diamond marks don't force redundant recomputes | `InvalidateFromParent`, no bump (§6.5) | `TestDiamondInvocations` |
 | I6 | Fast-path reads are linearizable snapshots, never torn | volatile + `ValueBox` release/acquire (§7) | wide-struct + monotonicity stress |
 | I7 | A flow never deadlocks on its own ContextLock | flow-scoped reentrancy; impossible waits throw (§8) | recursion tests |
 | I8 | Lock handoff never corrupts the releasing flow's scope | `ReleaseWaiters` leaves `AsyncLocal` alone (§8) | `ReleasingFlow_DoesNotCorruptScope…` |
-| I9 | No lock-order cycles | child→parent mutexes, down-paths lock-free, leaf monitors never await (§9) | Coyote, suite under load |
+| I9 | No lock-order cycles, except for the ones in §9 | child→parent mutexes, down-paths take monitors only and never two `Context.Lock`s, monitors never await (§9) | Coyote, suite under load, `Reactions_OnEachOthersFactory…` |
 | I10 | Join is the barrier: post-`WhenAll` reads need no locks | fork/join (§10) | structured suite |
-| I11 | Scopes are cleaned up only by their creator | `CreateNewScopeIfNeeded` → `bool` (§2) | `Reaction_ResumeInsideActiveEvaluation…` |
+| I11 | Scopes are cleaned up only by their creator | `CleanScope` only after `ForceNewScope` (§2) | `Reaction_ResumeInsideActiveEvaluation…` |
 | I12 | Reaction side effects are ordered per node | reaction mutex (§11) | `Reaction_ExecutionsNeverOverlap…` |
 | I13 | Without further writes the graph comes to rest | a replaced read keeps a node dirty but schedules nothing (§6.5) | `ReplacedReadTests` |
+| I14 | No captured read, no other write and no reaction it starts meets a write halfway | `Context.Mark` (§5) | `AtomicWriteTests` |
 
 ## 13. The user boundary: Sendable values and dynamic isolation checks
 
@@ -809,12 +921,12 @@ An experimental **actor engine** (`CreateActorSignal`/`CreateActorMemoizR`,
 [ADR 0006](../adr/0006-actor-engine-prototype.md)) replaces layers 1–3 wholesale for its nodes:
 all bookkeeping runs as synchronous turns of a per-context `GraphActor`, leaving only the
 generation guard (§6, inherent to lazy memoization) and the two-volatile-field fast path (§7).
-Its read-evidence commit guard does the job of §6.5's recorded reads. It can compare generations
-instead of value changes, because a cascade is a single turn there and no mark can overtake it.
+Its read-evidence commit guard does the job of §6.5's recorded reads, but it compares generations
+instead of value changes.
 
 ## 14. How this is verified
 
-Three complementary techniques, because no single one can prove a memory model:
+Four complementary techniques, because no single one can prove a memory model:
 
 1. **Deterministic interleaving tests** — `TaskCompletionSource` gates (created with
    `RunContinuationsAsynchronously`) park an evaluation at the exact instruction where a race
@@ -825,8 +937,15 @@ Three complementary techniques, because no single one can prove a memory model:
    Probabilistic, but they sweep interleavings no one thought to gate. Convergence is always
    asserted by *polling* (`TestHelpers.WaitForConvergenceAsync`); fixed delays are reserved for
    negative assertions ("nothing further may happen"), which cannot be polled.
-3. **Coyote systematic testing** — CI rewrites the assemblies and explores schedules exhaustively
-   (within iteration budgets) for the single-memo storm, the two-level chain race and the two
-   silent-mark races of §6.3 and §6.5. Nito.AsyncEx is rewritten as well, so a deadlock in its
-   `AsyncLock` is reported too. The static release/acquire arguments in §7 remain the authority
-   for pure memory-model claims, as tests cannot prove visibility on a relaxed model.
+3. **Random graphs** — `RandomGraphTests` plays small random graphs for ten seconds: one writer per
+   signal, several readers, reactions, transitions, nodes that fail. Whenever a graph is at rest, every
+   node must have the value of a computation from scratch. A failure names the seed that brings the same
+   graph and the same operations again.
+4. **Coyote systematic testing** — CI rewrites the assemblies and explores schedules exhaustively
+   (within iteration budgets) for the single-memo storm, the two-level chain race, `Invalidate`
+   against a recompute, two writes that meet in the same memos (§5), and two races of a write with a
+   parent that is recomputed for somebody else (§6.5). Those two come back only if a write is no longer
+   one step, too, so `LostInvalidationTests` checks the cells on their own. Nito.AsyncEx is rewritten as
+   well, so a deadlock in its `AsyncLock` is reported too. The static release/acquire arguments in §7
+   remain the authority for pure memory-model claims, as tests cannot prove visibility on a relaxed
+   model.

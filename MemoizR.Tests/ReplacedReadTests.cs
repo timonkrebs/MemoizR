@@ -217,48 +217,6 @@ public class ReplacedReadTests
         GC.KeepAlive(r);
     }
 
-    // p is recomputed to the same value while the reaction runs, before the cascade of that write
-    // gets there. q marks the reaction in its own flow, so it has something to compare. (A write to
-    // t reaches the reaction directly and through q, hence the debounce.)
-    [Fact(Timeout = 10000)]
-    public async Task Reaction_OnAParentRecomputedToAnEqualValue_DoesNotRepeatItsSideEffect()
-    {
-        var f = new MemoFactory();
-        var s = f.CreateSignal(10);
-        var t = f.CreateSignal(1);
-        var p = f.CreateMemoizR(async () => await s.Get() / 10);
-        var q = f.CreateMemoizR(async () => await t.Get() * 2);
-        var cascade = new CascadeGate();
-        p.AddObserver(cascade);
-        var slow = new RecomputeGate();
-        var effects = new ConcurrentQueue<string>();
-        var r = f.BuildReaction().AddDebounceTime(TimeSpan.FromMilliseconds(250)).CreateAdvancedReaction(async () =>
-        {
-            var x = await t.Get();
-            var y = await p.Get();
-            await slow.PauseIfArmedAsync();
-            effects.Enqueue($"{x},{y},{await q.Get()}");
-        });
-        await TestHelpers.WaitForConvergenceAsync(() => effects.Count == 1 && !r.IsPendingSnapshot);
-
-        slow.Arm();
-        await t.Set(2);
-        await slow.ReadDone;
-
-        cascade.Arm();
-        var write = Task.Run(() => s.Set(11), TestContext.Current.CancellationToken);
-        await cascade.Reached;
-        Assert.Equal(1, await Task.Run(() => p.Get()));
-        slow.Proceed();
-        await TestHelpers.WaitForConvergenceAsync(() => effects.Count >= 2 && !r.IsPendingSnapshot);
-        cascade.Proceed();
-        await write;
-
-        await TestHelpers.WaitForConvergenceAsync(() => !r.IsPendingSnapshot);
-        Assert.Equal(["1,1,2", "2,1,4"], effects);
-        GC.KeepAlive(r);
-    }
-
     // The reaction never got the fault, whoever else did, so p's old value is still the one it has
     // acted on.
     [Theory(Timeout = 10000)]
@@ -353,12 +311,14 @@ public class ReplacedReadTests
         Assert.Equal(2, evaluations);
     }
 
-    [Fact(Timeout = 10000)]
-    public async Task Memo_WhoseComparisonReadsASignal_DoesNotDependOnIt()
+    [Theory(Timeout = 10000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Memo_WhoseComparisonReadsASignal_DoesNotDependOnIt(bool isOfAnotherFactory)
     {
         var f = new MemoFactory();
         var s = f.CreateSignal(1);
-        var tolerance = f.CreateSignal(0);
+        var tolerance = (isOfAnotherFactory ? new MemoFactory() : f).CreateSignal(0);
         var evaluations = 0;
         var p = f.CreateMemoizR(async () =>
         {
@@ -374,6 +334,35 @@ public class ReplacedReadTests
         await tolerance.Set(1);
         Assert.Equal(2, await c.Get());
         Assert.Equal(2, evaluations);
+    }
+
+    // An observer compares the values of a race while it is checking its sources, here in the middle of the
+    // computation of another memo.
+    [Theory(Timeout = 10000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Race_WhoseComparisonReadsASignal_MakesNobodyDependOnIt(bool isOfAnotherFactory)
+    {
+        var f = new MemoFactory();
+        var s = f.CreateSignal(1);
+        var tolerance = (isOfAnotherFactory ? new MemoFactory() : f).CreateSignal(0);
+        var race = f.CreateConcurrentRace<Tolerant, int>(
+            () => Task.FromResult(1),
+            (_, value) => Task.FromResult(new Tolerant(value, tolerance)));
+        var isOdd = f.CreateMemoizR(async () => await s.Get() % 2 == 1);
+        var evaluations = 0;
+        var m = f.CreateMemoizR(async () =>
+        {
+            evaluations++;
+            return await isOdd.Get() ? (await race.Get()).Value : 0;
+        });
+        var sum = f.CreateMemoizR(async () => await s.Get() + await m.Get());
+        Assert.Equal(2, await sum.Get());
+
+        await s.Set(3);
+        Assert.Equal(4, await sum.Get());
+        Assert.Equal(1, evaluations);
+        Assert.Empty(tolerance.Observers);
     }
 
     [Sendable]

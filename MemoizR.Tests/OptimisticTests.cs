@@ -205,7 +205,7 @@ public class OptimisticTests
         });
 
         var run = act.Run("a");
-        await TestHelpers.WaitForConvergenceAsync(() => optimistic.Get().Result.Count == 1);
+        await TestHelpers.WaitForConvergenceAsync(() => optimistic.Get().Result.Contains("a (pending)"));
         Assert.Equal(new[] { "a (pending)" }, await optimistic.Get());
 
         server.SetResult();
@@ -236,6 +236,109 @@ public class OptimisticTests
         // A late Apply must throw instead of adding a patch no drop will ever own.
         await Assert.ThrowsAsync<InvalidOperationException>(() => leaked.Apply(optimistic, x => x + 5));
         Assert.Equal(10, await optimistic.Get());
+    }
+
+    // One read is about to need the memo that the other one has just asked for. With one scope for both,
+    // each would hold the lock that the other waits for.
+    [Theory(Timeout = 10000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Action_ReadingTwoMemosAtOnce_GetsBoth(bool startedByAReaction)
+    {
+        var f = new MemoFactory();
+        var s = f.CreateSignal(1);
+        var slow = new RecomputeGate();
+        slow.Arm();
+        var inner = f.CreateMemoizR(async () => await s.Get());
+        var outer = f.CreateMemoizR(async () =>
+        {
+            await slow.PauseIfArmedAsync();
+            return await inner.Get() * 10;
+        });
+        var values = (Outer: 0, Inner: 0);
+        var load = f.CreateAction<int>(async (_, _) =>
+        {
+            var first = outer.Get();
+            await slow.ReadDone;
+            var second = inner.Get();
+            slow.Proceed();
+            values = (await first, await second);
+        });
+        var run = new TaskCompletionSource<ActionRun>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r = startedByAReaction ? f.CreateReaction(s, v => run.SetResult(load.Run(v))) : null;
+        if (!startedByAReaction)
+        {
+            run.SetResult(load.Run(1));
+        }
+
+        await (await run.Task).Completion.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.Equal((10, 1), values);
+        GC.KeepAlive(r);
+    }
+
+    // It is no part of the memo. That holds where a write has a scope, too.
+    [Theory(Timeout = 10000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Action_StartedByAMemo_DoesNotReadForIt(bool isTheMemoOfAnotherFactory)
+    {
+        var (f, other) = (new MemoFactory(), new MemoFactory());
+        var total = f.CreateEagerRelativeSignal(1);
+        var s = (isTheMemoOfAnotherFactory ? f : other).CreateSignal(10);
+        var add = f.CreateAction<int>((_, _) => total.Set(v => v + s.Get().Result));
+        var m = (isTheMemoOfAnotherFactory ? other : f).CreateMemoizR(async () =>
+        {
+            await add.Run(0).Completion;
+            return 0;
+        });
+
+        await m.Get();
+
+        Assert.Equal(11, await total.Get());
+    }
+
+    // The body used to inherit the identity of the flow that starts the action, here an update of a
+    // reaction. Its writes then counted as nested in each other, and the lock refused the second one
+    // instead of letting it wait.
+    [Fact(Timeout = 10000)]
+    public async Task Action_StartedByAReaction_CanWriteTwoSignalsAtOnce()
+    {
+        var f = new MemoFactory();
+        var a = f.CreateEagerRelativeSignal(0);
+        var b = f.CreateEagerRelativeSignal(0);
+        using var firstIsWriting = new ManualResetEventSlim();
+        using var proceed = new ManualResetEventSlim();
+        var save = f.CreateAction<int>(async (value, _) =>
+        {
+            var first = Task.Run(() => a.Set(_ =>
+            {
+                firstIsWriting.Set();
+                proceed.Wait();
+                return value;
+            }));
+            firstIsWriting.Wait();
+            var second = Task.Run(() => b.Set(_ => value));
+            await Task.WhenAny(second, Task.Delay(100)); // time to be refused
+            proceed.Set();
+            await Task.WhenAll(first, second);
+        });
+        var draft = f.CreateSignal(0);
+        var run = new TaskCompletionSource<ActionRun>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r = f.BuildReaction().CreateReaction(draft, v =>
+        {
+            if (v > 0)
+            {
+                run.SetResult(save.Run(v));
+            }
+        });
+        await TestHelpers.WaitForConvergenceAsync(() => !r.IsPendingSnapshot);
+
+        await draft.Set(5);
+        await (await run.Task).Completion;
+
+        Assert.Equal((5, 5), (await a.Get(), await b.Get()));
+        GC.KeepAlive(r);
     }
 
     [Fact]

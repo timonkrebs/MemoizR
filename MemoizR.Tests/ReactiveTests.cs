@@ -502,7 +502,7 @@ public class ReactiveTests
     // Resume() called from inside an active evaluation (here: a memo's fn) must not tear down
     // the flow's ReactionScope -- it did not create it. With the old unconditional CleanScope,
     // the enclosing memo's dependency capture silently resolved to a fresh empty scope, its
-    // Sources were never wired, and later Sets never invalidated it.
+    // Sources were never wired, and later Sets never invalidated it. Now Resume has a scope of its own.
     [Fact(Timeout = 10000)]
     public async Task Reaction_ResumeInsideActiveEvaluation_DoesNotDestroyEnclosingScope()
     {
@@ -523,6 +523,158 @@ public class ReactiveTests
         // Dependency tracking must have survived the nested Resume: the Set must dirty m.
         Assert.Equal(10, await m.Get());
         GC.KeepAlive(r);
+    }
+
+    // They used to run on the scope of whoever resumed them. When the first one was done, nobody was
+    // reading there any more, so what the second one read after that did not count.
+    [Theory(Timeout = 10000)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Reactions_ResumedInParallelByAComputation_KeepTheirSources(bool ofAnotherFactory, bool isLeftBehind)
+    {
+        var f = new MemoFactory();
+        var (v1, v2) = (f.CreateSignal(1), f.CreateSignal(1));
+        var (gate1, gate2) = (new RecomputeGate(), new RecomputeGate());
+        var shown = 0;
+        var r1 = f.BuildReaction().CreateAdvancedReaction(async () =>
+        {
+            await gate1.PauseIfArmedAsync();
+            await v1.Get();
+        });
+        var r2 = f.BuildReaction().CreateAdvancedReaction(async () =>
+        {
+            await gate2.PauseIfArmedAsync();
+            Volatile.Write(ref shown, await v2.Get());
+        });
+        await AreAtRest();
+        r1.Pause();
+        r2.Pause();
+        await v1.Set(2);
+        await v2.Set(2);
+        await AreAtRest();
+        gate1.Arm();
+        gate2.Arm();
+
+        var isOver = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resuming = Task.CompletedTask;
+        await (ofAnotherFactory ? new MemoFactory() : f).CreateMemoizR(async () =>
+        {
+            resuming = ResumeBoth();
+            await (isLeftBehind ? Task.CompletedTask : resuming);
+            return 0;
+        }).Get();
+        isOver.SetResult();
+        await resuming;
+        await v2.Set(3);
+
+        await TestHelpers.WaitForConvergenceAsync(() => Volatile.Read(ref shown) == 3);
+        Assert.Equal(3, Volatile.Read(ref shown));
+        GC.KeepAlive(r1);
+        GC.KeepAlive(r2);
+
+        Task AreAtRest() =>
+            TestHelpers.WaitForConvergenceAsync(() => !r1.IsPendingSnapshot && !r2.IsPendingSnapshot);
+
+        async Task ResumeBoth()
+        {
+            await (isLeftBehind ? isOver.Task : Task.CompletedTask);
+            var first = r1.Resume();
+            await gate1.ReadDone;
+            var second = r2.Resume();
+            await gate2.ReadDone;
+            gate1.Proceed();
+            await first;
+            gate2.Proceed();
+            await second;
+        }
+    }
+
+    // The other way round: the memo used to miss what it read itself while the reaction was running.
+    [Fact(Timeout = 10000)]
+    public async Task Memo_ReadingWhileItResumesAReaction_KeepsItsSource()
+    {
+        var f = new MemoFactory();
+        var (s, v1) = (f.CreateSignal(1), f.CreateSignal(1));
+        var gate = new RecomputeGate();
+        var r = f.BuildReaction().CreateAdvancedReaction(async () =>
+        {
+            await gate.PauseIfArmedAsync();
+            await v1.Get();
+        });
+        await TestHelpers.WaitForConvergenceAsync(() => !r.IsPendingSnapshot);
+        r.Pause();
+        await v1.Set(2);
+        await TestHelpers.WaitForConvergenceAsync(() => !r.IsPendingSnapshot);
+        gate.Arm();
+        var m = f.CreateMemoizR(async () =>
+        {
+            var resuming = r.Resume();
+            await gate.ReadDone;
+            var value = await s.Get();
+            if (!resuming.IsCompleted)
+            {
+                gate.Proceed();
+            }
+            await resuming;
+            return value;
+        });
+        Assert.Equal(1, await m.Get());
+
+        await s.Set(2);
+        Assert.Equal(2, await m.Get());
+        GC.KeepAlive(r);
+    }
+
+    // A reaction does not wait for its async lambda. It used to end on a scope that the other one was
+    // using by then, lost its source and never ran again.
+    [Fact(Timeout = 10000)]
+    public async Task Reaction_WhoseAsyncLambdaResumesAnotherOne_RunsAgain()
+    {
+        var f = new MemoFactory();
+        var (isVisible, s) = (f.CreateSignal(true), f.CreateSignal(1));
+        var gate = new RecomputeGate();
+        var (shown, runs) = (0, 0);
+        var chart = f.BuildReaction().CreateAdvancedReaction(async () =>
+        {
+            await gate.PauseIfArmedAsync();
+            Volatile.Write(ref shown, await s.Get());
+        });
+        var r = f.BuildReaction().CreateReaction(isVisible, async v =>
+        {
+            Interlocked.Increment(ref runs);
+            if (v)
+            {
+                await chart.Resume();
+            }
+            else
+            {
+                chart.Pause();
+            }
+        });
+        await AreAtRest();
+        await isVisible.Set(false);
+        await AreAtRest();
+        await s.Set(2);
+        await AreAtRest();
+
+        gate.Arm();
+        await isVisible.Set(true);
+        await gate.ReadDone;
+        await TestHelpers.WaitForConvergenceAsync(() => !r.IsPendingSnapshot);
+        gate.Proceed();
+        await AreAtRest();
+        await s.Set(3);
+        await TestHelpers.WaitForConvergenceAsync(() => Volatile.Read(ref shown) == 3);
+        await isVisible.Set(false);
+        await TestHelpers.WaitForConvergenceAsync(() => Volatile.Read(ref runs) == 4);
+
+        Assert.Equal((3, 4), (shown, runs));
+        GC.KeepAlive(chart);
+        GC.KeepAlive(r);
+
+        Task AreAtRest() =>
+            TestHelpers.WaitForConvergenceAsync(() => !chart.IsPendingSnapshot && !r.IsPendingSnapshot);
     }
 
     // A test SynchronizationContext that runs posted callbacks on the thread pool, makes itself
@@ -860,8 +1012,8 @@ public class ReactiveTests
         GC.KeepAlive(r2);
     }
 
-    // The node mutex must serialize a reaction's updates: two debounced updates inherit
-    // *different* flows' ContextLocks (which therefore order nothing between them), and the
+    // The node mutex must serialize a reaction's updates: two debounced updates hold the
+    // ContextLocks of scopes of their own (which therefore order nothing between them), and the
     // generation guard protects only the State commit, not Execute's side effects. Overlapping
     // Executes would let a stale run apply its effects after a newer one finished.
     [Fact(Timeout = 20000)]

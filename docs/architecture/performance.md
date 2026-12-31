@@ -69,15 +69,17 @@ ordering role. Applied to `MemoBase<T>.Get`, `Signal.Get`, and `EagerRelativeSig
 The scope registry became a `ConcurrentDictionary`, taking scope resolution off the context-wide
 monitor entirely — this is what made parallel reads scale instead of convoying. Resurrecting a
 collected scope under a still-pinned key is atomic (a `GetOrAdd`/`TryUpdate` loop on the exact
-dead entry), because several tasks can share one flow key concurrently (debounced reaction
-updates inherit the triggering `Set`'s flow) and two racing a dead entry must agree on ONE fresh
+dead entry), because several tasks can share one flow key concurrently (whatever a computation
+starts inherits its key, and can outlive it) and two racing a dead entry must agree on ONE fresh
 scope — a last-write-wins overwrite would hand them different `ContextLock`s.
 
 ### 3. Amortized registry sweeping
 
 Scopes are held weakly, but the dictionary *entries* must still be removed. Instead of sweeping
-on every registration, the sweep now fires only when the registrations since the last sweep
-rival the table size — O(1) amortized per mint, table bounded by ~2× the live-flow count.
+with every new entry, the sweep now fires only when the new entries since the last sweep
+rival the table size — O(1) amortized per entry, table bounded by ~2× the live-flow count. In between
+nobody counts the entries either: `Count` takes every lock of the dictionary, and one that has been
+large keeps them for good.
 
 Note the sweep's contract (this trips people up in tests): `PruneDeadScopes` removes entries
 whose scope the GC **has actually collected** — it is a dead-entry sweep, not an eviction
@@ -101,10 +103,10 @@ is back to the gate (`BeginPull`), because it also has to note that somebody ask
 
 ### 5. De-asynced protocol helpers
 
-`CommitCleanOrRenotifyAsync` and `InvalidateAndPropagateAsync` are now plain `Task`-returning
-methods with synchronous fast-outs (`Task.CompletedTask`), so the common cases — suppressed
-invalidation, already-Clean commit — pay no async state machine and, for the commit, skip the
-cell gate entirely: if the state is already `CacheClean`, either this token's early commit
+`CommitCleanOrRenotify` and `InvalidateAndPropagate` are now plain synchronous methods, so the whole
+cascade pays no async state machine (it runs under one lock,
+[§5](concurrency.md#5-the-write-path-set-and-the-invalidation-cascade)). An already-Clean commit skips
+the cell gate as well: if the state is already `CacheClean`, either this token's early commit
 succeeded (every invalidation escalates the state away from Clean, so Clean implies an unchanged
 generation) or a newer evaluation committed; either way there is nothing to do.
 

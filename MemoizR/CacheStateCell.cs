@@ -12,10 +12,10 @@ namespace MemoizR;
 // node is left dirty for the next Get to recompute. The current state is exposed through a plain
 // volatile read so the lock-free Get fast path stays lock-free; only the writers take the gate.
 //
-// The generation only counts invalidations that arrive through a cascade. A parent that another
-// flow recomputed marks us silently (InvalidateFromParent), possibly long before the cascade gets
-// here, so two more facts are kept: whether our observers have been told, and what the evaluation
-// in flight has read.
+// The mark of a parent with a new value (InvalidateFromParent) does not count, because a write behind that
+// value has marked us before. But a parent can get one without a write, too: it recovers from a fault, or
+// it reads a race. So two more facts are kept: whether our observers have been told, and what the
+// evaluation in flight has read.
 internal sealed class CacheStateCell(CacheState initial)
 {
     private readonly Lock gate = new();
@@ -105,7 +105,7 @@ internal sealed class CacheStateCell(CacheState initial)
     // must be notified. Being this dirty already does not mean that they have been: a silent mark
     // tells nobody, and a faulted pull leaves us dirty under observers that settled. An observer
     // that commits Clean inside the race window is re-notified by the failed commit instead (see
-    // SignalHandlR.CommitCleanOrRenotifyAsync).
+    // SignalHandlR.CommitCleanOrRenotify).
     public bool Invalidate(CacheState newState, int round = 0) => Invalidate(newState, out _, round);
 
     // The out parameter returns the post-bump generation: the wavefront membership of THIS
@@ -174,10 +174,8 @@ internal sealed class CacheStateCell(CacheState initial)
     // if a concurrent invalidation won, leaving the node dirty for the next Get to recompute.
     //
     // If a parent replaced a value the evaluation has read, the commit counts, but the node stays
-    // dirty too. That is not a refusal, because there is nothing to announce: the write behind the
-    // new value has not reached us yet (it would have bumped the generation), so its cascade still
-    // comes by, finds our observers unnotified and re-runs a reaction. Without a write behind it (a
-    // parent recovered from a fault), the next Get recomputes.
+    // dirty too. That is not a refusal, because there is nothing to announce: a write behind the new
+    // value would have bumped the generation. The next Get recomputes.
     public bool TryCommitClean(int token)
     {
         lock (gate)

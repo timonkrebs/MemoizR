@@ -43,6 +43,11 @@ public partial class TodoList : MemoizRComponentBase
 @foreach (var todo in todos) { <TodoRow Item="@todo" /> }
 ```
 
+State that several circuits share needs a factory of its own, created inside of a singleton service.
+(Do not register that one as a `MemoFactory`. It would compete with the one that each circuit gets from
+`AddMemoizR`, and the last registration wins.) Components can bind to its nodes directly. But a memo or
+an optimistic state of a circuit cannot read them, because it would not hear about a change.
+
 Transitions (`MemoFactory.BeginTransition()`), pending indicators and optimistic state come
 from MemoizR.Reactive; see the [MemoizR repository](https://github.com/timonkrebs/MemoizR)
 and ADR 0007 for the design. For reactions owned by services rather than components, route a

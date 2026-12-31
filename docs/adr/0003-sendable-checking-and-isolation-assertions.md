@@ -43,8 +43,8 @@ have is the `Sendable` half. The unchecked surface is the **user boundary**:
    consumer on every flow shares the same instance, and nothing stops one flow from mutating it
    while another reads it — including readers on the lock-free `Get` fast path.
 2. **Computation closures capturing shared mutable state.** Different nodes' functions evaluate
-   concurrently on different flows (and `StructuredReduceJob` runs sibling functions in parallel
-   on one shared scope), so captured mutable locals/fields race.
+   concurrently on different flows (and the structured jobs run sibling functions in parallel),
+   so captured mutable locals/fields race.
 3. **Protocol-violating callers of internal mutators.** The documented contracts ("must only be
    called inside a ContextLock-serialized evaluation") were prose, enforced by review only.
 
@@ -124,7 +124,9 @@ The `AsyncAsymmetricLock` already converts impossible same-flow waits into excep
   **`MemoFactory.AssertEvaluationIsolated()`** passthrough — the public
   `preconditionIsolated()` analog: throws when the current flow is not inside a
   MemoizR-serialized graph evaluation. A flow with no pinned scope resolves a throwaway scope
-  whose lock was never acquired, so it correctly reads as not isolated. Because
+  whose lock was never acquired, so it correctly reads as not isolated. (The body of an `Untrack` has
+  no pinned scope either, but while the computation around it is running, its throwaway scopes share the
+  lock of that, so it reads as isolated.) Because
   `EagerRelativeSignal.Set` runs *user code* under its exclusive lock, that Set pins the scope
   it locks — so its callback resolves the very scope whose lock is held and correctly reads as
   isolated (plain `Signal.Set` runs no user code and keeps the cheaper unpinned path).

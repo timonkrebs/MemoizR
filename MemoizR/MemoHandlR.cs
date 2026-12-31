@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using Nito.AsyncEx;
 
 namespace MemoizR;
@@ -45,6 +46,9 @@ public abstract class SignalHandlR : IMemoHandlR
     // Value nodes read both from the box of the value.
     internal virtual int ValueChanges => 0;
     internal virtual int Publications => 0;
+
+    // Whether others can depend on us, which is every node but a reaction.
+    internal virtual bool CanBeObserved => true;
 
     /// <summary>
     /// Stable per-context identity for causality stamps (issue #39): signals appear in stamps
@@ -103,15 +107,32 @@ public abstract class SignalHandlR : IMemoHandlR
     {
         lock (Lock)
         {
+            var hasDied = false;
             foreach (var existing in Observers)
             {
-                if (existing.TryGetTarget(out var o) && ReferenceEquals(o, observer))
+                if (!existing.TryGetTarget(out var o))
+                {
+                    hasDied = true;
+                }
+                else if (ReferenceEquals(o, observer))
                 {
                     return;
                 }
             }
+            if (hasDied)
+            {
+                SweepObservers();
+            }
             Observers = [.. Observers, new(observer)];
         }
+    }
+
+    // A node that has simply been dropped unsubscribes from nothing, and every write would go on walking
+    // over it. Must be called under Lock.
+    private void SweepObservers()
+    {
+        System.Diagnostics.Debug.Assert(Lock.IsHeldByCurrentThread);
+        Observers = [.. Observers.Where(x => x.TryGetTarget(out _))];
     }
 
     void IMemoHandlR.RemoveObserver(IMemoizR observer) => RemoveObserver(observer);
@@ -229,8 +250,8 @@ public abstract class SignalHandlR : IMemoHandlR
     {
         AssertRewiringIsolated();
         var self = (IMemoizR)this;
-        // Resolve the scope once: every Context.ReactionScope access takes the context-wide lock
-        // plus a dictionary probe, and this method reads it many times per recompute.
+        // Resolve the scope once: every Context.ReactionScope access probes the scope registry, and
+        // this method reads it many times per recompute.
         var scope = Context.ReactionScope;
 
         IMemoHandlR[] newSources;
@@ -303,29 +324,37 @@ public abstract class SignalHandlR : IMemoHandlR
     // Escalate this node's dirtiness (a Stale) and propagate CacheCheck to our observers, unless
     // they were already notified since our value was last asked for. The generation is bumped in
     // either case (see CacheStateCell.Invalidate); an observer that commits Clean inside the race
-    // window is re-notified by CommitCleanOrRenotifyAsync instead.
+    // window is re-notified by CommitCleanOrRenotify instead.
     // EXCEPT when a write-wavefront observer is active (ADR 0007): a pruned cascade would hide
-    // the tagged write from the downstream reactions' registrations, so it always propagates
-    // (see WavefrontFlow).
-    // Non-async on purpose: the suppressed case is the common one under write storms and should
-    // not pay for an async state machine.
-    internal Task InvalidateAndPropagateAsync(CacheState state)
+    // the tagged write from the downstream reactions' registrations, so it passes us the first time
+    // in any case (see WavefrontFlow). Hence no short-circuit: it has to know that it was here.
+    internal void InvalidateAndPropagate(CacheState state, Cascade cascade, CacheState forObservers = CacheState.CacheCheck)
     {
-        if (!stateCell.Invalidate(state, Context.NotificationRound) && !WavefrontFlow.IsActive)
+        if (stateCell.Invalidate(state, Context.NotificationRound) | cascade.HasToPass(this))
         {
-            return Task.CompletedTask;
+            PropagateStaleToObservers(forObservers, cascade);
         }
-
-        return PropagateStaleToObserversAsync();
     }
 
-    internal async Task PropagateStaleToObserversAsync(CacheState state = CacheState.CacheCheck)
+    internal void PropagateStaleToObservers(CacheState state, Cascade cascade)
     {
+        var hasDied = false;
         foreach (var observer in Observers)
         {
             if (observer.TryGetTarget(out var o))
             {
-                await o.Stale(state);
+                o.Stale(state, cascade);
+            }
+            else
+            {
+                hasDied = true;
+            }
+        }
+        if (hasDied)
+        {
+            lock (Lock)
+            {
+                SweepObservers();
             }
         }
     }
@@ -334,22 +363,20 @@ public abstract class SignalHandlR : IMemoHandlR
     // invalidation landed mid-evaluation, this node stays dirty for its next Get/update -- but an
     // observer may have committed Clean against our pre-invalidation value in the same window
     // (the invalidation cascade stops at nodes that already passed one on, so it can have missed
-    // the observer entirely), so re-notify the observers; for a reaction observer this also
-    // re-schedules its debounced update. Without this, a node whose commit lost the race could
+    // the observer entirely), so re-notify the observers; a reaction then asks for another debounced
+    // update, unless one is waiting already. Without this, a node whose commit lost the race could
     // leave a descendant cached-stale with nothing ever re-dirtying it.
     // Non-async, with a lock-free pre-check: if the state is already Clean, either this very
     // token's early commit succeeded (every invalidation escalates the state away from Clean, so
     // Clean here implies an unchanged generation) or a newer evaluation committed -- in both
     // cases there is nothing to do (whichever commit won already notified the stabilization
     // listeners), and the common recompute path skips the gate entirely.
-    internal Task CommitCleanOrRenotifyAsync(int token)
+    internal void CommitCleanOrRenotify(int token)
     {
-        if (stateCell.State == CacheState.CacheClean || TryCommitCleanAndNotify(token))
+        if (stateCell.State != CacheState.CacheClean && !TryCommitCleanAndNotify(token))
         {
-            return Task.CompletedTask;
+            Context.Mark(cascade => PropagateStaleToObservers(CacheState.CacheCheck, cascade));
         }
-
-        return PropagateStaleToObserversAsync();
     }
 
     // Begin an evaluation (see CacheStateCell.BeginEvaluation). After a failed one this one is likely
@@ -387,11 +414,13 @@ public abstract class SignalHandlR : IMemoHandlR
         {
             if (source is IMemoizR memoizR)
             {
-                var update = memoizR.UpdateIfNecessary(); // UpdateIfNecessary can change our state
-                await update.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                if (update.IsFaulted)
+                try
                 {
-                    parentFault ??= update.Exception!.InnerException ?? update.Exception;
+                    await memoizR.UpdateIfNecessary().ConfigureAwait(false); // UpdateIfNecessary can change our state
+                }
+                catch (Exception exception)
+                {
+                    parentFault ??= exception;
                 }
             }
 
@@ -433,10 +462,14 @@ public abstract class MemoHandlR<T> : SignalHandlR
     // The clean fast-path read as a completed task, cached in the box so it is created at most
     // once per publication: the Get fast paths hand it out directly instead of paying an async
     // state machine whose builder allocates a fresh Task<T> per read (the runtime only caches
-    // result tasks for a handful of primitive values).
-    internal Task<T> CachedValueTask => valueBox.CompletedTask;
+    // result tasks for a handful of primitive values). Null if a node of another context is behind the
+    // value: what a reader gets then depends on who it is (see ReadFor).
+    internal Task<T>? CachedValueTask => valueBox.CompletedTask;
 
     public override StampEvidence Evidence => valueBox.Evidence;
+
+    // Set if a node of another context is behind the value (see Context.CheckReader).
+    internal ExceptionDispatchInfo? ForeignRead => valueBox.ForeignRead;
 
     internal override int ValueChanges => valueBox.Changes;
     internal override int Publications => valueBox.Publications;
@@ -449,6 +482,12 @@ public abstract class MemoHandlR<T> : SignalHandlR
     {
         var box = valueBox;
         (reader as SignalHandlR)?.stateCell.RecordRead(this, box.Changes);
+        if (box.ForeignRead != null)
+        {
+            // A reaction can catch the exception, and then publishes a stamp all the same.
+            Context.MarkStampCaptureUnverifiable(reader);
+            LockEngineFlow.HandOver(box.ForeignRead);
+        }
         return (box.Value, box.Evidence);
     }
 
@@ -487,20 +526,46 @@ public abstract class MemoHandlR<T> : SignalHandlR
         valueBox = new ValueBox(value, StampEvidence.UnverifiableEvidence);
     }
 
+    // The write of a signal is one step (see Context.Mark). The bumped trigger is published atomically
+    // with the value: the stamp rides in the same box swap, so readers can never pair them
+    // inconsistently. A stamps-disabled context builds no stamp at all. The caller starts the reactions
+    // once it has left its own lock: their timers come from the user's TimeProvider.
+    private protected Action? WriteAndMark(T value, long trigger)
+    {
+        return Context.MarkOnly(cascade =>
+        {
+            if (Context.StampsEnabled)
+            {
+                SetValueAndStamp(value, CausalityStamp.ForSignal(Id, trigger, Context.Epoch));
+            }
+            else
+            {
+                SetValueUnstamped(value);
+            }
+            // A reaction of another context registers under the lock of that one, gets a scope (which is a
+            // barrier as well), and then reads. So it finds the new value, or we find it.
+            Interlocked.MemoryBarrier();
+            PropagateStaleToObservers(CacheState.CacheDirty, cascade);
+        });
+    }
+
     // Publish a computed value together with the evidence captured during the evaluation that
     // produced it. Shared by MemoBase and ConcurrentRace; the race passes the capture it closed
     // at winner selection.
-    internal void PublishValueWithCapturedStamps(T value, bool changed) => PublishValueWithStamps(value, Context.TakeStampCapture(this), changed: changed);
+    internal void PublishValueWithCapturedStamps(T value, bool changed, ExceptionDispatchInfo? foreignRead = null) =>
+        PublishValueWithStamps(value, Context.TakeStampCapture(this), changed: changed, foreignRead: foreignRead);
 
-    internal void PublishValueWithStamps(T value, StampCapture capture, int winningBranch = 0, bool changed = false)
+    internal void PublishValueWithStamps(
+        T value, StampCapture capture, int winningBranch = 0, bool changed = false, ExceptionDispatchInfo? foreignRead = null)
     {
         // A stamps-disabled context publishes the shared Unverifiable evidence: the capture is
         // always empty there, and sealing it would produce None -- an honest-looking "depends
-        // on nothing" claim no disabled context can actually make.
+        // on nothing" claim no disabled context can actually make. A value that a node of another
+        // context is behind gets the same, because the capture does not name that node.
         var previous = valueBox;
-        valueBox = new ValueBox(value, Context.StampsEnabled
+        valueBox = new ValueBox(value, Context.StampsEnabled && foreignRead == null
             ? StampEvidence.FromCapture(capture, winningBranch)
-            : StampEvidence.UnverifiableEvidence, changed ? previous.Changes + 1 : previous.Changes, previous.Publications + 1);
+            : StampEvidence.UnverifiableEvidence, changed ? previous.Changes + 1 : previous.Changes, previous.Publications + 1, foreignRead);
     }
 
     internal MemoHandlR(Context context) : base(context)
@@ -525,6 +590,7 @@ public abstract class MemoHandlR<T> : SignalHandlR
     private protected async Task<(T Value, StampEvidence Evidence)> TrackDependencyAndRead()
     {
         ActorFlowGuards.RejectLockNodeReadInsideActorComputation();
+        Context.CheckReader();
 
         // An unpinned flow can have no capturing reaction (its scope would be freshly minted),
         // so the read needs no scope at all.
@@ -550,17 +616,19 @@ public abstract class MemoHandlR<T> : SignalHandlR
         return pair;
     }
 
-    private sealed class ValueBox(T value, StampEvidence evidence, int changes = 0, int publications = 0)
+    private sealed class ValueBox(
+        T value, StampEvidence evidence, int changes = 0, int publications = 0, ExceptionDispatchInfo? foreignRead = null)
     {
         public readonly T Value = value;
         public readonly StampEvidence Evidence = evidence;
         public readonly int Changes = changes;
         public readonly int Publications = publications;
+        public readonly ExceptionDispatchInfo? ForeignRead = foreignRead;
 
         // Benign race: two concurrent creations produce interchangeable completed tasks over
         // the same immutable box, so no synchronization is needed.
         private Task<T>? completedTask;
-        public Task<T> CompletedTask => completedTask ??= Task.FromResult(Value);
+        public Task<T>? CompletedTask => completedTask ??= ForeignRead == null ? Task.FromResult(Value) : null;
     }
 }
 

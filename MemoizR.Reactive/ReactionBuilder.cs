@@ -34,6 +34,12 @@ public sealed class ReactionBuilder
         return this;
     }
 
+    /// <summary>
+    /// How long a reaction waits after a write before it runs, so that one run covers all the writes
+    /// until then (1 ms by default). Further writes do not extend the wait: as long as they keep
+    /// coming, the reaction runs about once per <paramref name="debounceTime"/>. The run sees the
+    /// <see cref="AsyncLocal{T}"/> values of the first of these writes.
+    /// </summary>
     public ReactionBuilder AddDebounceTime(TimeSpan debounceTime)
     {
         this.debounceTime = debounceTime;
@@ -113,7 +119,7 @@ public sealed class ReactionBuilder
         var enumerator = new AsyncEnumerator<T> { GetNext = tcs.Task };
         var reaction = Build(async () =>
         {
-            var result = await memo.Get();
+            var result = await ReadSingleDependencyAsync(memo);
             var oldTsc = tcs;
             var newTcs = new TaskCompletionSource<T>();
             tcs = newTcs;
@@ -134,15 +140,32 @@ public sealed class ReactionBuilder
     {
         if (executor == null)
         {
-            uiAction();
+            RunLast(uiAction);
             return;
         }
 
         await ExecutorInvoke.RunAsync(executor, () =>
         {
-            uiAction();
+            RunLast(uiAction);
             return Task.CompletedTask;
         });
+    }
+
+    // What an async lambda reads after the first await that has to wait is no part of the update. On the
+    // thread of a user interface, it nearly always goes on before that has ended.
+    private static void RunLast(Action uiAction)
+    {
+        try
+        {
+            uiAction();
+        }
+        finally
+        {
+            if (LockEngineFlow.Reader.Value is { } reader)
+            {
+                reader.IsOver = true;
+            }
+        }
     }
 
     // Register one dependency in the reaction's capture: deterministic parameter-order tracking
@@ -158,12 +181,29 @@ public sealed class ReactionBuilder
     {
         foreach (var dependency in dependencies)
         {
-            var unwrapped = dependency is INodeBackedGetR backed ? backed.Node : dependency;
-            if (unwrapped is IMemoHandlR handler)
+            if (Unwrap(dependency) is IMemoHandlR handler)
             {
                 memoFactory.Context.CheckDependenciesTheSame(handler);
             }
         }
+    }
+
+    private static object Unwrap(object dependency) => dependency is INodeBackedGetR backed ? backed.Node : dependency;
+
+    internal static bool IsOfAnotherFactory(object dependency, MemoFactory memoFactory) =>
+        Unwrap(dependency) is SignalHandlR node && node.Context != memoFactory.Context;
+
+    // A single dependency needs no scope of its own, so this is a plain tracked read. Only that a node
+    // of another factory does not find us then (see Context.CheckReader): we have to register at it like
+    // the overloads with several dependencies do.
+    private Task<T> ReadSingleDependencyAsync<T>(IStateGetR<T> memo)
+    {
+        if (IsOfAnotherFactory(memo, memoFactory))
+        {
+            RegisterDependencies(memo);
+            return EvaluateOnOwnScopeAsync(memo);
+        }
+        return memo.Get();
     }
 
     // Evaluate one dependency on its own pinned scope. The parallel sibling evaluations and the
@@ -257,7 +297,7 @@ public sealed class ReactionBuilder
     {
         return Build(async () =>
         {
-            var v1 = await memo.Get();
+            var v1 = await ReadSingleDependencyAsync(memo);
             await InvokeActionAsync(() => action(v1));
         });
     }

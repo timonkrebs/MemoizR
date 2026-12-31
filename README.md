@@ -160,7 +160,8 @@ var addTodo = f.CreateAction<string>(async (todo, ctx) =>
 {
     await ctx.Apply(optimistic, list => list.Add($"{todo} (pending)")); // instant projection
     var confirmed = await api.SaveAsync(todo, ctx.Token);               // the process step
-    await todos.Set(list => list.Add(confirmed));  // confirm atomically: overlapping runs compose
+    // confirm atomically: overlapping runs compose. Do it last: the patch stays until the body ends
+    await todos.Set(list => list.Add(confirmed));
 });                                        // fault/cancel => patch dropped => automatic rollback
 
 var run = addTodo.Run("write docs");
@@ -279,6 +280,11 @@ protected override void OnInitialized()
     Bind(addTodo.IsPending, p => submitDisabled = p);  // pending indicator drives the button
 }
 ```
+
+State that several circuits share needs a factory of its own, created inside of a singleton service.
+(Do not register that one as a `MemoFactory`. It would compete with the one that each circuit gets from
+`AddMemoizR`, and the last registration wins.) Components can bind to its nodes directly, but a memo or
+an optimistic state of a circuit cannot read them: it would not hear about a change.
 
 Reactions owned by services rather than components can target a renderer dispatcher directly
 with `f.AddBlazorDispatcher(dispatcher)`. A runnable end-to-end demo — optimistic todo list

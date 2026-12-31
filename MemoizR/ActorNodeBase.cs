@@ -53,12 +53,11 @@ internal static class ActorFlowGuards
     // permanent staleness, so the read is rejected on the flow. The evaluating computation is
     // found through the context-agnostic LockEngineFlow ambient (a computation of ANY context
     // on this flow is the same staleness, so the node's own context must not be the only one
-    // checked), and its capture state re-checked through that context -- which keeps
-    // Context.Untrack working as the escape hatch: an untracked snapshot read is exactly what
-    // it asks for (it clears CurrentReaction, so the capture predicate goes quiet).
+    // checked). Nothing is capturing in the body of a Context.Untrack, so that stays the escape
+    // hatch: an untracked snapshot read is exactly what it asks for.
     public static void RejectUntrackedReadInsideLockComputation()
     {
-        if (LockEngineFlow.EvaluatingContext.Value is { IsComputationCapturing: true })
+        if (LockEngineFlow.Reader.Value is { IsCapturing: true })
         {
             throw new InvalidOperationException(
                 "An actor-engine node was read from inside a lock-engine computation. The two engines " +
@@ -213,7 +212,7 @@ public abstract class ActorNodeBase
     // The diamond down-link: a parent that recomputed to a changed value marks its observers
     // dirty WITHOUT bumping their generation -- during the observer's own evaluation (it is
     // reading that very parent) the mark must be absorbed, not treated as a concurrent
-    // invalidation (concurrency.md §6.4).
+    // invalidation (concurrency.md §6.5).
     internal void MarkDirtyFromParent()
     {
         AssertOnActor();

@@ -1,3 +1,5 @@
+using System.Runtime.ExceptionServices;
+
 namespace MemoizR.StructuredConcurrency;
 
 // ConcurrentRace deliberately deviates from the MemoBase<T> protocol: it recomputes on EVERY
@@ -49,10 +51,11 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
 
     public Task<(T Value, StampEvidence Evidence)> GetWithEvidence() => ReadWithEvidence();
 
-    internal override Task<(T Value, StampEvidence Evidence)> ReadWithEvidence()
+    internal override async Task<(T Value, StampEvidence Evidence)> ReadWithEvidence()
     {
         ActorFlowGuards.RejectLockNodeReadInsideActorComputation();
-        return Context.EvaluateUnderLockAsync(mutex, async () =>
+        Context.CheckReader();
+        return await Context.EvaluateUnderLockAsync(mutex, async () =>
         {
             // The capturing computation this read belongs to, resolved BEFORE Update installs
             // the race as CurrentReaction: a race is uncached and registers no dependency edge,
@@ -82,6 +85,7 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
                 {
                     Context.RecordSourceStamp(caller, Id, raceEvidence.Stamp);
                 }
+                LockEngineFlow.HandOver(ForeignRead);
                 return (value, raceEvidence);
             }
             catch
@@ -94,8 +98,9 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
     }
 
     /** run the computation fn, updating the cached value */
-    private async Task<(T Value, StampEvidence Evidence)> Update()
+    private async Task<(T Value, StampEvidence Evidence)> Update(bool isObserverAsking = false)
     {
+        var (oldValue, wasForeign) = (Value, ForeignRead != null);
         if (State == CacheState.Evaluating) throw new InvalidOperationException("Cyclic behavior detected");
         stateCell.BeginPull();
         if (lastRunFailed)
@@ -123,6 +128,7 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
         //    per branch, so a losing branch's mixed re-read cannot destroy a clean winner.
         // The WhenAll join inside Run is the barrier that publishes the locals to this flow.
         StampCapture? winnerCapture = null;
+        ExceptionDispatchInfo? foreignRead = null;
         var winnerBranch = 0;
 
         try
@@ -134,10 +140,11 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
                 {
                     winnerBranch = branch;
                     winnerCapture = Context.TakeStampCapture(this);
+                    foreignRead = frame.ForeignRead;
                 },
             };
             var newValue = await job.Run(Context.CancellationTokenSource!.Token);
-            PublishValueWithStamps(newValue, winnerCapture ?? Context.TakeStampCapture(this), winnerBranch);
+            PublishValueWithStamps(newValue, winnerCapture ?? Context.TakeStampCapture(this), winnerBranch, foreignRead: foreignRead);
             State = CacheState.CacheClean;
             if (lastRunFailed)
             {
@@ -158,39 +165,30 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
             frame.Restore();
         }
 
+        // The run is over, so what a user Equals reads is no source of whatever is being computed around the
+        // observer.
+        if (isObserverAsking && (wasForeign != (ForeignRead != null) || !Equals(oldValue, Value)))
+        {
+            MarkObserversDirty();
+        }
+
         // The node mutex is still held: nothing can republish between the update above and this
         // box read, so the pair is the one this update produced.
         return ValueAndEvidence;
     }
 
-    // Same scaffold as Get; the recomputed value is awaited for effect and discarded. A different
-    // result marks the observers dirty only here, where one of them checks whether its sources
-    // changed. A Get must not: every read can bring a different result, so the memos over a race
-    // would outdate each other in turn, and one that reads two of them would never be cached.
+    // Same scaffold as Get; the recomputed value is awaited for effect and discarded. Only here, where an
+    // observer checks whether its sources changed, does a different result mark the observers dirty. A Get
+    // must not: every read can bring a different result, so the memos over a race would outdate each other
+    // in turn, and one that reads two of them would never be cached.
     Task IMemoizR.UpdateIfNecessary()
     {
-        return Context.UpdateUnderLockAsync(mutex, async () =>
-        {
-            var oldValue = Value;
-            await Update();
-            if (!Equals(oldValue, Value))
-            {
-                MarkObserversDirty();
-            }
-        });
+        return Context.UpdateUnderLockAsync(mutex, () => Update(isObserverAsking: true));
     }
 
-    async Task IMemoizR.Stale(CacheState state)
+    void IMemoizR.Stale(CacheState state, Cascade cascade)
     {
-        // Like SignalHandlR.InvalidateAndPropagateAsync, an active write-wavefront observer
-        // (ADR 0007) overrides the already-notified pruning: the cascade must reach downstream
-        // reactions so the tagged write registers with them.
-        if (!stateCell.Invalidate(state, Context.NotificationRound) && !WavefrontFlow.IsActive)
-        {
-            return;
-        }
-
-        await PropagateStaleToObserversAsync(CacheState.CacheDirty);
+        InvalidateAndPropagate(state, cascade, CacheState.CacheDirty);
     }
 
     // Deliberately NO finalizer: the CancellationTokenSource is CONTEXT-wide and shared by every

@@ -47,9 +47,9 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
         // async state machine, no per-read Task<T> -- and the State (acquire) read still
         // precedes the box read. ReadWithEvidence re-checks the same condition for callers
         // that need the (value, evidence) pair.
-        if (State == CacheState.CacheClean && !Context.HasFlowScope)
+        if (State == CacheState.CacheClean && !Context.HasFlowScope && CachedValueTask is { } cached)
         {
-            return CachedValueTask;
+            return cached;
         }
         return GetSlow();
     }
@@ -74,6 +74,7 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
     internal async Task<(T Value, StampEvidence Evidence)> ReadWithEvidence(IMemoHandlR? isolatedReader)
     {
         ActorFlowGuards.RejectLockNodeReadInsideActorComputation();
+        Context.CheckReader();
 
         // An UNPINNED flow's scope would be freshly minted with CurrentReaction == null by
         // construction, so a clean read from one needs no scope at all: two volatile reads and
@@ -82,7 +83,7 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
         // returns the (value, evidence) pair of one publication -- never torn (see MemoHandlR).
         if (State == CacheState.CacheClean && !Context.HasFlowScope)
         {
-            return ValueAndEvidence;
+            return ReadFor(isolatedReader);
         }
 
         var scope = Context.GetOrCreateScope();
@@ -223,7 +224,7 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
         // By now, we're clean -- unless a Stale invalidated us along the way, in which case leave
         // the node dirty so the next Get recomputes instead of caching a stale value (and
         // re-notify observers that may have committed Clean against our pre-invalidation value).
-        await CommitCleanOrRenotifyAsync(token);
+        CommitCleanOrRenotify(token);
     }
 
     // Whether any evaluation ever committed a value. Only touched under the node mutex.
@@ -264,13 +265,15 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
             // nodes, too. ValuesEqual itself can be costly (sequence comparisons), so skip it when
             // nobody is listening. Our first value is news even if it is default(T): whoever has
             // settled without one did so on our fault.
-            scope.CurrentReaction = null;
-            changed = Observers.Length > 0 && (!hasComputedOnce || !ValuesEqual(oldValue, newValue));
+            frame.EndComputation();
+            var foreignRead = frame.ForeignRead;
+            changed = Observers.Length > 0
+                && (!hasComputedOnce || (foreignRead == null) != (ForeignRead == null) || !ValuesEqual(oldValue, newValue));
             hasComputedOnce = true;
             // Publish the value with the joined captured stamps in one box swap, then Clean
             // early so lock-free fast-path readers can serve the new value while the links are
             // rewired; the trailing commit below re-confirms after the diamond propagation.
-            PublishValueWithCapturedStamps(newValue, changed);
+            PublishValueWithCapturedStamps(newValue, changed, foreignRead);
             TryCommitCleanAndNotify(token);
 
             if (RewireOwnLinks)
@@ -317,7 +320,7 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
         // update until a signal changes -- unless a Stale invalidated us mid-evaluation, in which
         // case the commit is dropped, the node stays dirty for the next Get, and observers that
         // raced us to Clean are re-notified.
-        await CommitCleanOrRenotifyAsync(token);
+        CommitCleanOrRenotify(token);
     }
 
     private void ReplaceFailedReads(IMemoHandlR[] reads)
@@ -353,7 +356,7 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
                 // Self to Dirty (must recompute), observers to CacheCheck (they re-run only if
                 // the recompute changes the value) -- the same shape as a parent-driven Stale,
                 // including the always-bumped generation that refuses in-flight commits.
-                await InvalidateAndPropagateAsync(CacheState.CacheDirty);
+                Context.Mark(cascade => InvalidateAndPropagate(CacheState.CacheDirty, cascade));
             }
         }
         finally
@@ -369,8 +372,8 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
         return Context.UpdateUnderLockAsync(mutex, UpdateIfNecessary);
     }
 
-    Task IMemoizR.Stale(CacheState state)
+    void IMemoizR.Stale(CacheState state, Cascade cascade)
     {
-        return InvalidateAndPropagateAsync(state);
+        InvalidateAndPropagate(state, cascade);
     }
 }
