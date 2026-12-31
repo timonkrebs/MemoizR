@@ -789,9 +789,11 @@ The exception/cancellation rule: any child fault cancels the
 whole resource group, the join is still awaited, and the faults are rethrown **aggregated**
 (`AggregateException`), never half-observed.
 
-One fault does not cancel it: the child has read a node of another factory (§1). The group shares its
-token with the whole context, so this would also cut short whoever depends on the map, and that would go
-on serving its last good value. (The branches of a race have a token of their own, so they are stopped.)
+The token of the group is linked to that of the context. A fault cancels the latter, and with it
+everything else that is running in the context. Only two things cancel nothing but the group: the winner
+of a race, and a child that has read a node of another factory (§1). That fails in every run, so it would
+keep cutting short whoever else is computing. A memo that depends on the map would then even go on serving
+its last good value.
 
 `ConcurrentRace` opts out of the commit protocol: it recomputes on every `Get`, so a clobbered
 `Clean` can never produce a stale read — the simplest possible exemption from §6. All it keeps is

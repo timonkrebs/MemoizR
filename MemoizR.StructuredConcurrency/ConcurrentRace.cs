@@ -130,7 +130,7 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
         try
         {
             State = CacheState.Evaluating;
-            using var job = new StructuredRaceJob<T, I>(action, fns, Context.CancellationTokenSource!)
+            var job = new StructuredRaceJob<T, I>(action, fns, Context.CancellationTokenSource!)
             {
                 OnWinnerSelected = branch =>
                 {

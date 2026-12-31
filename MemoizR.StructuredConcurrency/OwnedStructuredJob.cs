@@ -11,15 +11,32 @@ public abstract class OwnedStructuredJob<T> : StructuredJobBase<T>
 {
     // The node whose Sources the accumulated child captures wire onto.
     private protected readonly IMemoizR owner;
+    private readonly CancellationTokenSource cancellationTokenSource;
 
     // Sources captured by the parallel child tasks, accumulated under Lock; HandleSubscriptions
     // reads them after the Task.WhenAll join (the join is the barrier).
     private IList<IMemoHandlR> allSources = [];
     private protected Lock Lock { get; } = new();
 
-    private protected OwnedStructuredJob(IMemoizR owner)
+    private protected OwnedStructuredJob(IMemoizR owner, Context context)
     {
         this.owner = owner;
+        this.cancellationTokenSource = context.CancellationTokenSource!;
+    }
+
+    // A child that fails cancels whatever is running in the context. But if it has read a node of another
+    // one, it fails in every run, so that stops only its siblings. How these end then is no failure of
+    // their own.
+    private protected void CancelAfter(Exception exception, StructuredResourceGroup resourceGroup)
+    {
+        if (ForeignNodeException.IsBehind(exception))
+        {
+            resourceGroup.Cancel();
+        }
+        else if (!resourceGroup.Token.IsCancellationRequested)
+        {
+            cancellationTokenSource.Cancel();
+        }
     }
 
     // Publish the deduplicated captured sources onto the owner after the WhenAll join.

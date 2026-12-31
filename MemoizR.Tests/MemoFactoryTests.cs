@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using MemoizR.Reactive;
+using MemoizR.StructuredConcurrency;
 using xRetry.v3;
 
 namespace MemoizR.Tests;
@@ -142,6 +143,40 @@ public class MemoFactoryTests
         });
 
         Assert.Equal(10, await race.Get());
+    }
+
+    // The other child would wait for good, and the read with it.
+    [Theory(Timeout = 10000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Map_WhoseChildReadsANodeOfAnotherFactory_StopsItsOtherChildrenAndNothingElse(bool isReduction)
+    {
+        var f = new MemoFactory();
+        var s = new MemoFactory().CreateSignal(1);
+        var gate = new RecomputeGate();
+        gate.Arm();
+        var healthy = f.CreateConcurrentMap(async group =>
+        {
+            await gate.PauseIfArmedAsync();
+            group.Token.ThrowIfCancellationRequested();
+            return 2;
+        });
+        Func<IStructuredResourceGroup, Task<int>>[] children =
+        [
+            async _ => await s.Get(),
+            async group =>
+            {
+                await Task.Delay(Timeout.Infinite, group.Token);
+                return 0;
+            }
+        ];
+
+        var computing = healthy.Get();
+        await gate.ReadDone;
+        await AssertRefused(isReduction ? f.CreateConcurrentMapReduce(children).Get : f.CreateConcurrentMap(children).Get);
+        gate.Proceed();
+
+        Assert.Equal([2], await computing);
     }
 
     // After any other error, a node that has a last good value goes on serving it. Only its first reader
