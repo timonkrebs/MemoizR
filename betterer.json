@@ -1,0 +1,12 @@
+{
+  "$schema": "https://raw.githubusercontent.com/timonkrebs/BettererNet/main/src/BettererNet.Cli/betterer.schema.json",
+  "tests": {
+    "Nullable warnings": { "type": "build", "project": "MemoizR.slnx", "diagnostics": ["nullable"] },
+    "Complex methods": { "type": "build", "project": "MemoizR.slnx", "diagnostics": ["S3776"] },
+    "Fixed waits in tests": {
+      "type": "regex",
+      "pattern": "await Task\\.Delay\\((?=[^;]*TestContext\\.Current\\.CancellationToken\\))",
+      "includes": ["**/*.Tests/**/*.cs"]
+    }
+  }
+}

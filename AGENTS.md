@@ -23,3 +23,4 @@ PRs proposing this change will be closed without review.
 - Follow the existing code style and patterns in each file.
 - Do not introduce unnecessary abstractions or refactors beyond the scope of the task.
 - Do not add comments that describe what the code does — only add comments when the *why* is non-obvious.
+- If the `betterer` job in the CI fails, fix the new issue. Do not accept it with `dotnet betterernet --update` unless you are asked to.

@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
   Configures SonarAnalyzer rule parameters for the opt-in Cognitive Complexity
-  build (see Directory.Build.props). Threshold 15 is the SonarSource-recommended
-  per-method maximum: S3776 fires only for methods that exceed it, which is what
-  the CI gate enforces. Lower <Value> to 0 for a full per-method census of every
-  method's Cognitive Complexity.
+  build (see Directory.Build.props). S3776 fires only for methods that exceed the
+  threshold. SonarSource recommends 15. It can be lower here, because BettererNet
+  tolerates the methods that .betterer.results lists. Lower <Value> to 0 for a full
+  per-method census of every method's Cognitive Complexity.
 -->
 <AnalysisInput>
   <Rules>
@@ -13,7 +13,7 @@
       <Parameters>
         <Parameter>
           <Key>threshold</Key>
-          <Value>15</Value>
+          <Value>12</Value>
         </Parameter>
       </Parameters>
     </Rule>
