@@ -14,19 +14,22 @@
         dotnet build -p:MeasureCognitiveComplexity=true
 
     This pulls in the SonarAnalyzer.CSharp Roslyn analyzer and silences every
-    rule except S3776. With the default SonarLint.xml threshold (15), S3776
-    warns for any method that exceeds the recommended per-method maximum:
+    rule except S3776, which warns for any method that exceeds the SonarLint.xml
+    threshold (12):
 
         S3776: Refactor this method to reduce its Cognitive Complexity from N ...
 
-    The CI "cognitive-complexity" job escalates that warning to an error
-    (-p:WarningsAsErrors=S3776), so a method above 15 fails the build. Lower the
-    SonarLint.xml threshold to 0 for a full per-method census of every method's N.
-    Remove the three files (Directory.Build.props, cognitive-complexity.globalconfig,
-    SonarLint.xml) to unwire it entirely.
+    BettererNet builds with the flag, too (see betterer.json). So the CI "betterer"
+    job fails for a new method above the threshold, and for a known one that gets
+    more complex. Lower the SonarLint.xml threshold to 0 for a full per-method
+    census of every method's N.
+    Remove the test in betterer.json and the three files (Directory.Build.props,
+    cognitive-complexity.globalconfig, SonarLint.xml) to unwire it entirely.
   -->
 
   <PropertyGroup>
+    <!-- BettererNet sets BettererReports for its own build. -->
+    <MeasureCognitiveComplexity Condition="'$(MeasureCognitiveComplexity)' == '' and '$(BettererReports)' != ''">true</MeasureCognitiveComplexity>
     <MeasureCognitiveComplexity Condition="'$(MeasureCognitiveComplexity)' == ''">false</MeasureCognitiveComplexity>
   </PropertyGroup>
 

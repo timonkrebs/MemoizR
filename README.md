@@ -326,3 +326,9 @@ Example From: [Khalid Abuhakmeh](https://khalidabuhakmeh.com/memoizr-declarative
 Run the test suite with `dotnet test`. Thread interleavings of the locking code
 are explored systematically with [Microsoft Coyote](https://microsoft.github.io/coyote/); see
 [docs/Coyote.md](docs/Coyote.md) for how to rewrite the assemblies and run the Coyote tests.
+
+The CI also fails for new nullable warnings, complex methods and fixed waits in tests.
+[BettererNet](https://github.com/timonkrebs/BettererNet) tolerates the known ones, which
+`.betterer.results` lists. To check a change, run `dotnet tool restore` once and then
+`dotnet betterernet`. If that updates the file, commit it. A new issue that is justified can
+be accepted with `dotnet betterernet --update`.

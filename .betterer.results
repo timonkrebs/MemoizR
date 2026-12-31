@@ -1,0 +1,90 @@
+{
+  "version": "3",
+  "results": {
+    "Complex methods": {
+      "MemoizR.Analyzers/ComputationLambdas.cs": [
+        { "line": 46, "column": 49, "rule": "S3776", "message": "Refactor this method to reduce its Cognitive Complexity from 14 to the 12 allowed." },
+        { "line": 209, "column": 43, "rule": "S3776", "message": "Refactor this method to reduce its Cognitive Complexity from 13 to the 12 allowed." }
+      ],
+      "MemoizR.Analyzers/ReceiverChains.cs": [
+        { "line": 91, "column": 55, "rule": "S3776", "message": "Refactor this method to reduce its Cognitive Complexity from 13 to the 12 allowed." }
+      ],
+      "MemoizR.Reactive/ReactionBuilder.cs": [
+        { "line": 221, "column": 21, "rule": "S3776", "message": "Refactor this method to reduce its Cognitive Complexity from 15 to the 12 allowed." }
+      ],
+      "MemoizR.Tests/CausalityStampEncodingTests.cs": [
+        { "line": 70, "column": 17, "rule": "S3776", "message": "Refactor this method to reduce its Cognitive Complexity from 13 to the 12 allowed." }
+      ],
+      "MemoizR.Tests/RandomGraphTests.cs": [
+        { "line": 166, "column": 34, "rule": "S3776", "message": "Refactor this method to reduce its Cognitive Complexity from 13 to the 12 allowed." },
+        { "line": 219, "column": 28, "rule": "S3776", "message": "Refactor this method to reduce its Cognitive Complexity from 13 to the 12 allowed." }
+      ],
+      "MemoizR/CausalityStamp.cs": [
+        { "line": 495, "column": 28, "rule": "S3776", "message": "Refactor this method to reduce its Cognitive Complexity from 14 to the 12 allowed." }
+      ],
+      "MemoizR/MemoBase.cs": [
+        { "line": 74, "column": 60, "rule": "S3776", "message": "Refactor this method to reduce its Cognitive Complexity from 14 to the 12 allowed." }
+      ]
+    },
+    "Fixed waits in tests": {
+      "MemoizR.Tests/ActorEngineTests.cs": [
+        { "line": 496, "column": 17, "message": "await Task.Delay(" },
+        { "line": 544, "column": 17, "message": "await Task.Delay(" }
+      ],
+      "MemoizR.Tests/CausalityTriggerClockTests.cs": [
+        { "line": 473, "column": 9, "message": "await Task.Delay(" }
+      ],
+      "MemoizR.Tests/ExecutorTests.cs": [
+        { "line": 50, "column": 13, "message": "await Task.Delay(" }
+      ],
+      "MemoizR.Tests/MemoFactoryTests.cs": [
+        { "line": 706, "column": 9, "message": "await Task.Delay(" }
+      ],
+      "MemoizR.Tests/ReactiveTests.cs": [
+        { "line": 94, "column": 9, "message": "await Task.Delay(" },
+        { "line": 106, "column": 9, "message": "await Task.Delay(" },
+        { "line": 113, "column": 9, "message": "await Task.Delay(" },
+        { "line": 120, "column": 9, "message": "await Task.Delay(" },
+        { "line": 127, "column": 9, "message": "await Task.Delay(" },
+        { "line": 134, "column": 9, "message": "await Task.Delay(" },
+        { "line": 161, "column": 9, "message": "await Task.Delay(" },
+        { "line": 1067, "column": 9, "message": "await Task.Delay(" },
+        { "line": 1129, "column": 9, "message": "await Task.Delay(" },
+        { "line": 1191, "column": 9, "message": "await Task.Delay(" },
+        { "line": 1215, "column": 9, "message": "await Task.Delay(" }
+      ],
+      "MemoizR.Tests/StormTests.cs": [
+        { "line": 50, "column": 13, "message": "await Task.Delay(" }
+      ],
+      "MemoizR.Tests/StructuredAsyncLockTests.cs": [
+        { "line": 137, "column": 9, "message": "await Task.Delay(" },
+        { "line": 139, "column": 9, "message": "await Task.Delay(" },
+        { "line": 141, "column": 9, "message": "await Task.Delay(" },
+        { "line": 480, "column": 9, "message": "await Task.Delay(" },
+        { "line": 496, "column": 9, "message": "await Task.Delay(" }
+      ],
+      "MemoizR.Tests/TimeProviderTests.cs": [
+        { "line": 33, "column": 9, "message": "await Task.Delay(" },
+        { "line": 37, "column": 9, "message": "await Task.Delay(" },
+        { "line": 72, "column": 9, "message": "await Task.Delay(" },
+        { "line": 77, "column": 9, "message": "await Task.Delay(" },
+        { "line": 105, "column": 9, "message": "await Task.Delay(" },
+        { "line": 115, "column": 9, "message": "await Task.Delay(" },
+        { "line": 179, "column": 13, "message": "await Task.Delay(" }
+      ]
+    },
+    "Nullable warnings": {
+      "MemoizR.Tests/OptimisticTests.cs": [
+        { "line": 16, "column": 68, "rule": "CS8620", "message": "Argument of type 'Signal<ImmutableList<string>>' cannot be used for parameter 'source' of type 'IStateGetR<ImmutableList<string>>' in 'OptimisticState<ImmutableList<string>> ReactiveMemoFactory.CreateOptimistic<ImmutableList<string>>(MemoFactory memoFactory, IStateGetR<ImmutableList<string>> source, string label = \"Optimistic\")' due to differences in the nullability of reference types." },
+        { "line": 24, "column": 30, "rule": "CS8602", "message": "Dereference of a possibly null reference." },
+        { "line": 97, "column": 68, "rule": "CS8620", "message": "Argument of type 'Signal<ImmutableList<string>>' cannot be used for parameter 'source' of type 'IStateGetR<ImmutableList<string>>' in 'OptimisticState<ImmutableList<string>> ReactiveMemoFactory.CreateOptimistic<ImmutableList<string>>(MemoFactory memoFactory, IStateGetR<ImmutableList<string>> source, string label = \"Optimistic\")' due to differences in the nullability of reference types." },
+        { "line": 109, "column": 30, "rule": "CS8602", "message": "Dereference of a possibly null reference." },
+        { "line": 122, "column": 22, "rule": "CS8604", "message": "Possible null reference argument for parameter 'collection' in 'void Assert.Empty(IEnumerable collection)'." },
+        { "line": 195, "column": 68, "rule": "CS8620", "message": "Argument of type 'Signal<ImmutableList<string>>' cannot be used for parameter 'source' of type 'IStateGetR<ImmutableList<string>>' in 'OptimisticState<ImmutableList<string>> ReactiveMemoFactory.CreateOptimistic<ImmutableList<string>>(MemoFactory memoFactory, IStateGetR<ImmutableList<string>> source, string label = \"Optimistic\")' due to differences in the nullability of reference types." },
+        { "line": 215, "column": 22, "rule": "CS8604", "message": "Possible null reference argument for parameter 'collection' in 'void Assert.Empty(IEnumerable collection)'." },
+        { "line": 373, "column": 68, "rule": "CS8620", "message": "Argument of type 'Signal<ImmutableList<string>>' cannot be used for parameter 'source' of type 'IStateGetR<ImmutableList<string>>' in 'OptimisticState<ImmutableList<string>> ReactiveMemoFactory.CreateOptimistic<ImmutableList<string>>(MemoFactory memoFactory, IStateGetR<ImmutableList<string>> source, string label = \"Optimistic\")' due to differences in the nullability of reference types." },
+        { "line": 382, "column": 30, "rule": "CS8602", "message": "Dereference of a possibly null reference." }
+      ]
+    }
+  }
+}

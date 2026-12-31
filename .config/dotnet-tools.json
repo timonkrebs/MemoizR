@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "isRoot": true,
+  "tools": {
+    "betterernet.cli": {
+      "version": "0.6.1-alpha",
+      "commands": [
+        "betterernet"
+      ],
+      "rollForward": false
+    }
+  }
+}
