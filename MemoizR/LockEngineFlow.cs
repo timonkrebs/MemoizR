@@ -1,3 +1,5 @@
+using System.Runtime.ExceptionServices;
+
 namespace MemoizR;
 
 // Flow-ambient marker of the lock-engine computation currently evaluating on this flow --
@@ -14,6 +16,23 @@ namespace MemoizR;
 internal static class LockEngineFlow
 {
     internal static readonly AsyncLocal<LockEngineReader?> Reader = new();
+
+    // For whoever reads a value that a node of another context is behind (see Context.CheckReader). A
+    // computation goes on with it, and passes the exception on with its own value. Everybody else gets the
+    // exception.
+    internal static void HandOver(ExceptionDispatchInfo? foreignRead)
+    {
+        if (foreignRead == null)
+        {
+            return;
+        }
+        if (Reader.Value is { IsOver: false, CanBeObserved: true } reader)
+        {
+            reader.ForeignRead ??= foreignRead;
+            return;
+        }
+        foreignRead.Throw();
+    }
 }
 
 // Who evaluates: a node that others can depend on, or a reaction. Neither the node itself nor its scope,
@@ -25,22 +44,10 @@ internal sealed class LockEngineReader(Context context, bool canBeObserved)
     // more, so the guards let it pass, and it no longer reads on the scope.
     internal volatile bool IsOver;
 
+    // The first read of a node of another context, if there was one (see HandOver).
+    internal volatile ExceptionDispatchInfo? ForeignRead;
+
     internal Context Context => context;
     internal bool CanBeObserved => canBeObserved;
     internal bool IsCapturing => !IsOver && context.IsComputationCapturing;
-}
-
-// Thrown for the read of a node of another context. It has a type of its own, because it is a mistake in
-// the program and does not pass by itself: a node that fails with it no longer serves its last good value
-// (MemoBase.Update), and a child that fails with it does not cancel everything else in the context.
-internal sealed class ForeignNodeException(string message) : InvalidOperationException(message)
-{
-    // A map throws it within an AggregateException, and a computation can wrap it, too.
-    internal static bool IsBehind(Exception? exception) => exception switch
-    {
-        null => false,
-        ForeignNodeException => true,
-        AggregateException aggregate => aggregate.InnerExceptions.Any(IsBehind),
-        _ => IsBehind(exception.InnerException),
-    };
 }

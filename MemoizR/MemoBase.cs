@@ -47,9 +47,9 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
         // async state machine, no per-read Task<T> -- and the State (acquire) read still
         // precedes the box read. ReadWithEvidence re-checks the same condition for callers
         // that need the (value, evidence) pair.
-        if (State == CacheState.CacheClean && !Context.HasFlowScope)
+        if (State == CacheState.CacheClean && !Context.HasFlowScope && CachedValueTask is { } cached)
         {
-            return CachedValueTask;
+            return cached;
         }
         return GetSlow();
     }
@@ -227,8 +227,7 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
         CommitCleanOrRenotify(token);
     }
 
-    // Whether Value comes from a run that has succeeded, and none has read a node of another context since.
-    // Only touched under the node mutex.
+    // Whether there is a last good value. Only touched under the node mutex.
     private bool hasGoodValue;
 
     // What failed runs have read beyond our Sources, which stay those of our last value. We keep the
@@ -267,12 +266,14 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
             // nobody is listening. Our first value is news even if it is default(T): whoever has
             // settled without one did so on our fault.
             frame.EndComputation();
-            changed = Observers.Length > 0 && (!hasGoodValue || !ValuesEqual(oldValue, newValue));
+            var foreignRead = frame.ForeignRead;
+            changed = Observers.Length > 0
+                && (!hasGoodValue || (foreignRead == null) != (ForeignRead == null) || !ValuesEqual(oldValue, newValue));
             hasGoodValue = true;
             // Publish the value with the joined captured stamps in one box swap, then Clean
             // early so lock-free fast-path readers can serve the new value while the links are
             // rewired; the trailing commit below re-confirms after the diamond propagation.
-            PublishValueWithCapturedStamps(newValue, changed);
+            PublishValueWithCapturedStamps(newValue, changed, foreignRead);
             TryCommitCleanAndNotify(token);
 
             if (RewireOwnLinks)
@@ -284,15 +285,15 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
                 ReplaceFailedReads([]);
             }
         }
-        catch (Exception exception)
+        catch
         {
             // With a last good value, stay CacheCheck: the documented contract is "serve the
             // last good value; the next write recomputes and recovers" (see
             // Memo_TransientException_DoesNotPoisonNode). Before ANY success there is no good
             // value -- a CacheCheck would let the next Get commit Clean over default(T) and
             // serve fabricated data forever -- so stay Dirty: every Get retries the computation
-            // and surfaces the error until one succeeds. The same goes from the read of a node of
-            // another context on: our last good value would hide that from all but the first reader.
+            // and surfaces the error until one succeeds. After the read of a node of another context,
+            // the last one is no good either: no write of that would make us run again.
             //
             // What only earlier failed runs have read goes when this one has read something new, or a
             // memo that keeps failing on nodes of its own would collect them. Otherwise it stays:
@@ -302,7 +303,7 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
             {
                 ReplaceFailedReads(reads);
             }
-            hasGoodValue &= !ForeignNodeException.IsBehind(exception);
+            hasGoodValue &= frame.ForeignRead == null;
             FailEvaluation(token, hasGoodValue ? CacheState.CacheCheck : CacheState.CacheDirty);
             throw;
         }

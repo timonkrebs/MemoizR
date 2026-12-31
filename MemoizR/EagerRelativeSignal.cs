@@ -64,7 +64,7 @@ public sealed class EagerRelativeSignal<T> : MemoHandlR<T>, IStampedGetR<T>
         // plain top-level read allocates nothing.
         if (!Context.HasFlowScope)
         {
-            return CachedValueTask;
+            return CachedValueTask!;
         }
         return GetTracked();
     }

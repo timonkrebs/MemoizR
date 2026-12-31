@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using Nito.AsyncEx;
 
 namespace MemoizR;
@@ -404,9 +405,8 @@ public abstract class SignalHandlR : IMemoHandlR
     // fault (null when none); the caller then stays un-committed so a later pass retries it --
     // and a reaction additionally reports the fault to its stabilization listeners, because no
     // commit will follow (ADR 0007). Faults are suppressed here (not thrown) so one bad parent
-    // does not abort the scan of the others, unless it has read a node of another context: that
-    // marks THIS node dirty, too. Only the scan is shared -- the commit that follows differs per
-    // node type, so it stays at the call site.
+    // does not abort the scan of the others. Only the scan is shared -- the commit that follows
+    // differs per node type, so it stays at the call site.
     internal async Task<Exception?> ScanParentsForDirty()
     {
         Exception? parentFault = null;
@@ -421,11 +421,6 @@ public abstract class SignalHandlR : IMemoHandlR
                 catch (Exception exception)
                 {
                     parentFault ??= exception;
-                    // Our last good value must not hide that one, so run into it as well.
-                    if (ForeignNodeException.IsBehind(exception))
-                    {
-                        stateCell.InvalidateFromParent(CacheState.CacheDirty);
-                    }
                 }
             }
 
@@ -467,10 +462,14 @@ public abstract class MemoHandlR<T> : SignalHandlR
     // The clean fast-path read as a completed task, cached in the box so it is created at most
     // once per publication: the Get fast paths hand it out directly instead of paying an async
     // state machine whose builder allocates a fresh Task<T> per read (the runtime only caches
-    // result tasks for a handful of primitive values).
-    internal Task<T> CachedValueTask => valueBox.CompletedTask;
+    // result tasks for a handful of primitive values). Null if a node of another context is behind the
+    // value: what a reader gets then depends on who it is (see ReadFor).
+    internal Task<T>? CachedValueTask => valueBox.CompletedTask;
 
     public override StampEvidence Evidence => valueBox.Evidence;
+
+    // Set if a node of another context is behind the value (see Context.CheckReader).
+    internal ExceptionDispatchInfo? ForeignRead => valueBox.ForeignRead;
 
     internal override int ValueChanges => valueBox.Changes;
     internal override int Publications => valueBox.Publications;
@@ -483,6 +482,12 @@ public abstract class MemoHandlR<T> : SignalHandlR
     {
         var box = valueBox;
         (reader as SignalHandlR)?.stateCell.RecordRead(this, box.Changes);
+        if (box.ForeignRead != null)
+        {
+            // A reaction can catch the exception, and then publishes a stamp all the same.
+            Context.MarkStampCaptureUnverifiable(reader);
+            LockEngineFlow.HandOver(box.ForeignRead);
+        }
         return (box.Value, box.Evidence);
     }
 
@@ -547,9 +552,11 @@ public abstract class MemoHandlR<T> : SignalHandlR
     // Publish a computed value together with the evidence captured during the evaluation that
     // produced it. Shared by MemoBase and ConcurrentRace; the race passes the capture it closed
     // at winner selection.
-    internal void PublishValueWithCapturedStamps(T value, bool changed) => PublishValueWithStamps(value, Context.TakeStampCapture(this), changed: changed);
+    internal void PublishValueWithCapturedStamps(T value, bool changed, ExceptionDispatchInfo? foreignRead = null) =>
+        PublishValueWithStamps(value, Context.TakeStampCapture(this), changed: changed, foreignRead: foreignRead);
 
-    internal void PublishValueWithStamps(T value, StampCapture capture, int winningBranch = 0, bool changed = false)
+    internal void PublishValueWithStamps(
+        T value, StampCapture capture, int winningBranch = 0, bool changed = false, ExceptionDispatchInfo? foreignRead = null)
     {
         // A stamps-disabled context publishes the shared Unverifiable evidence: the capture is
         // always empty there, and sealing it would produce None -- an honest-looking "depends
@@ -557,7 +564,7 @@ public abstract class MemoHandlR<T> : SignalHandlR
         var previous = valueBox;
         valueBox = new ValueBox(value, Context.StampsEnabled
             ? StampEvidence.FromCapture(capture, winningBranch)
-            : StampEvidence.UnverifiableEvidence, changed ? previous.Changes + 1 : previous.Changes, previous.Publications + 1);
+            : StampEvidence.UnverifiableEvidence, changed ? previous.Changes + 1 : previous.Changes, previous.Publications + 1, foreignRead);
     }
 
     internal MemoHandlR(Context context) : base(context)
@@ -608,17 +615,19 @@ public abstract class MemoHandlR<T> : SignalHandlR
         return pair;
     }
 
-    private sealed class ValueBox(T value, StampEvidence evidence, int changes = 0, int publications = 0)
+    private sealed class ValueBox(
+        T value, StampEvidence evidence, int changes = 0, int publications = 0, ExceptionDispatchInfo? foreignRead = null)
     {
         public readonly T Value = value;
         public readonly StampEvidence Evidence = evidence;
         public readonly int Changes = changes;
         public readonly int Publications = publications;
+        public readonly ExceptionDispatchInfo? ForeignRead = foreignRead;
 
         // Benign race: two concurrent creations produce interchangeable completed tasks over
         // the same immutable box, so no synchronization is needed.
         private Task<T>? completedTask;
-        public Task<T> CompletedTask => completedTask ??= Task.FromResult(Value);
+        public Task<T>? CompletedTask => completedTask ??= ForeignRead == null ? Task.FromResult(Value) : null;
     }
 }
 

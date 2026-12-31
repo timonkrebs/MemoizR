@@ -110,14 +110,23 @@ makes their lock-free reads safe (§4, discipline 3).
 A `MemoFactory` owns one `Context`; factories constructed with the same context key share a
 `Context` through a static weak map, so independent factories are isolated by default. A node looks
 for its reader in the scope of its *own* context, so it could never tell a computation of another one
-about a change. A memo, map, reduction or race that reads such a node therefore gets an
-`InvalidOperationException` (`Context.CheckReader`), unless the read is wrapped in `Untrack` of the
-reader's factory. (One on a flow that does not inherit the `ExecutionContext` slips through.) Unlike other
-errors, this one does not give way to the last good value (§6.4). Only a reaction can depend on nodes of
-another factory: `CreateReaction` names them, so it registers with them itself. What the body of an
-`AdvancedReaction` or the action of a `Reaction` reads there is a snapshot, taken as in an `Untrack` (§2).
-(On the scope of the reaction, a memo of that factory that it is computing in parallel would take it for a
-source of its own.)
+about a change. So nobody may take the value of a memo, map, reduction or race that reads such a node out
+of the graph (`Context.CheckReader`), unless the read is wrapped in `Untrack` of the reader's factory. The
+computation runs to its end all the same, because something can wait for the rest of it, like another
+child of a map, and is cached like any other. But its value carries an `InvalidOperationException` with the
+stack trace of the read. A computation that reads this value goes on as well, and passes the exception on
+with its own. Everybody else gets the exception instead of the value: a `Get` at the top level or in an
+action, and a reaction. (In a race, only what is read before it has a winner counts. And a read on a flow
+that does not inherit the `ExecutionContext` slips through.)
+
+If the computation fails after such a read, its reader gets that error, as always. But the last good value
+does not take its place: the node runs again with every `Get` until it succeeds, because no write would
+make it. (A computation that catches the error still keeps its fallback.)
+
+Only a reaction can depend on nodes of another factory: `CreateReaction` names them, so it registers with
+them itself. What the body of an `AdvancedReaction` or the action of a `Reaction` reads there is a
+snapshot, taken as in an `Untrack` (§2). (On the scope of the reaction, a memo of that factory that it is
+computing in parallel would take it for a source of its own.)
 
 ---
 
@@ -517,14 +526,6 @@ the source that failed nor runs it again. What only earlier failed runs have rea
 run reads something new, so a memo that keeps failing on nodes of its own does not collect them. The
 next success drops the rest.
 
-One error does not pass like that: a node of another factory was read (§1). If the last good value took
-its place, only the first reader would hear of it, and nobody at all if that is a memo, because a parent
-scan swallows a fault. So a node that fails with it has no good value any more: it stays dirty, as before
-its first success, and every `Get` runs it again. A parent scan that runs into it marks its own node
-dirty. That one then runs as well, and fails with the same error, or it catches that. (So at the end of a
-chain of n memos, the first `Get` runs the one at its start n times, and every later one once. If maps
-read it on several paths, every `Get` runs it for each of them.)
-
 Two gaps remain. If the run that reads something new fails before it gets to a source that only an
 earlier failed run had read, a write to that source goes unnoticed. And a memo whose very first run
 fails or is canceled before it has read anything is subscribed to nothing, so only a `Get` can bring
@@ -576,8 +577,8 @@ nobody. So the evaluation also records which source it got a fault from and how 
 has published by then (`RecordFault`), and this record outlives the commit: the parent scan consults
 it as well. Only the node that got the fault is affected. To every other observer an equal value
 remains no change. The first value a node ever publishes marks its observers in any case, `default(T)`
-included: whoever has settled before it did so on a fault. The same goes for the first one after the read
-of a node of another factory (§6.4).
+included: whoever has settled before it did so on a fault. The same goes for a value that a node of another
+factory is behind (§1) if that did not hold for the last one, and the other way round.
 
 A commit on outdated inputs still counts, so whoever waits for the evaluation is released, and it is
 not treated like a refused one (§6.3) because there is nothing to announce: a write would have changed
@@ -788,12 +789,6 @@ a `Set`.
 The exception/cancellation rule: any child fault cancels the
 whole resource group, the join is still awaited, and the faults are rethrown **aggregated**
 (`AggregateException`), never half-observed.
-
-The token of the group is linked to that of the context. A fault cancels the latter, and with it
-everything else that is running in the context. Only two things cancel nothing but the group: the winner
-of a race, and a child that has read a node of another factory (§1). That fails in every run, so it would
-keep cutting short whoever else is computing. A memo that depends on the map would then even go on serving
-its last good value.
 
 `ConcurrentRace` opts out of the commit protocol: it recomputes on every `Get`, so a clobbered
 `Clean` can never produce a stale read — the simplest possible exemption from §6. All it keeps is

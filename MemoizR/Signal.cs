@@ -72,7 +72,7 @@ public sealed class Signal<T> : MemoHandlR<T>, IStampedGetR<T?>
         // for an unconstrained T (the ? is annotation-only), hence the cast through object.
         if (!Context.HasFlowScope)
         {
-            return (Task<T?>)(object)CachedValueTask;
+            return (Task<T?>)(object)CachedValueTask!;
         }
         return GetTracked();
     }

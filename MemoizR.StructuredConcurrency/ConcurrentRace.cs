@@ -1,3 +1,5 @@
+using System.Runtime.ExceptionServices;
+
 namespace MemoizR.StructuredConcurrency;
 
 // ConcurrentRace deliberately deviates from the MemoBase<T> protocol: it recomputes on EVERY
@@ -83,6 +85,7 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
                 {
                     Context.RecordSourceStamp(caller, Id, raceEvidence.Stamp);
                 }
+                LockEngineFlow.HandOver(ForeignRead);
                 return (value, raceEvidence);
             }
             catch
@@ -97,7 +100,7 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
     /** run the computation fn, updating the cached value */
     private async Task<(T Value, StampEvidence Evidence)> Update(bool isObserverAsking = false)
     {
-        var oldValue = Value;
+        var (oldValue, wasForeign) = (Value, ForeignRead != null);
         if (State == CacheState.Evaluating) throw new InvalidOperationException("Cyclic behavior detected");
         stateCell.BeginPull();
         if (lastRunFailed)
@@ -125,21 +128,23 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
         //    per branch, so a losing branch's mixed re-read cannot destroy a clean winner.
         // The WhenAll join inside Run is the barrier that publishes the locals to this flow.
         StampCapture? winnerCapture = null;
+        ExceptionDispatchInfo? foreignRead = null;
         var winnerBranch = 0;
 
         try
         {
             State = CacheState.Evaluating;
-            var job = new StructuredRaceJob<T, I>(action, fns, Context.CancellationTokenSource!)
+            using var job = new StructuredRaceJob<T, I>(action, fns, Context.CancellationTokenSource!)
             {
                 OnWinnerSelected = branch =>
                 {
                     winnerBranch = branch;
                     winnerCapture = Context.TakeStampCapture(this);
+                    foreignRead = frame.ForeignRead;
                 },
             };
             var newValue = await job.Run(Context.CancellationTokenSource!.Token);
-            PublishValueWithStamps(newValue, winnerCapture ?? Context.TakeStampCapture(this), winnerBranch);
+            PublishValueWithStamps(newValue, winnerCapture ?? Context.TakeStampCapture(this), winnerBranch, foreignRead: foreignRead);
             State = CacheState.CacheClean;
             if (lastRunFailed)
             {
@@ -162,7 +167,7 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
 
         // The run is over, so what a user Equals reads is no source of whatever is being computed around the
         // observer.
-        if (isObserverAsking && !Equals(oldValue, Value))
+        if (isObserverAsking && (wasForeign != (ForeignRead != null) || !Equals(oldValue, Value)))
         {
             MarkObserversDirty();
         }

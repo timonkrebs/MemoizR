@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using MemoizR.StructuredAsyncLock;
 using Nito.AsyncEx;
 
@@ -544,22 +545,23 @@ public class Context
         }
 
         // A node looks for its reader on the scope of its own context, so it cannot tell a computation of
-        // another one about a change: whatever that caches would stay outdated. An Untrack asks for just
-        // that, even where a Set in its body has a scope again. (Do not ask the scope who is reading. The
-        // memos that a computation reads in parallel come and go there.)
-        if (reader.CanBeObserved && Untracked.Value?.Computation != reader)
+        // another one about a change: whatever that caches would stay outdated. So nobody may take the value
+        // out of the graph. But the computation goes on, because something can wait for the rest of it, like
+        // another child of a map. A reaction caches nothing, and an Untrack asks for just that, even where a
+        // Set in its body has a scope again. (Do not ask the scope who is reading. The memos that a
+        // computation reads in parallel come and go there.)
+        if (reader.CanBeObserved && reader.ForeignRead == null && Untracked.Value?.Computation != reader)
         {
-            throw new ForeignNodeException(
+            reader.ForeignRead = ExceptionDispatchInfo.Capture(ExceptionDispatchInfo.SetCurrentStackTrace(new InvalidOperationException(
                 "A computation read a node that belongs to another MemoFactory. That node cannot tell it " +
                 "about a change, so it, or whoever reads it, would keep an outdated value. Create nodes " +
                 "that must depend on each other from one factory, or share a context by key " +
                 "(new MemoFactory(\"sharedKey\")), or wrap the read in Untrack of the computation's " +
-                "factory for a deliberately untracked snapshot.");
+                "factory for a deliberately untracked snapshot.")));
         }
 
-        // A reaction caches nothing, and only Resume and Transition.Settled pass its exceptions on, so it
-        // just gets the value. But as in an Untrack, or a memo that it computes in parallel would take this
-        // read for one of its own.
+        // The read has a scope of its own, as in an Untrack, or a memo that the computation reads in parallel
+        // would take it for one of its own.
         reader.Context.LeaveScope();
     }
 

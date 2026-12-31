@@ -3,14 +3,16 @@ namespace MemoizR.StructuredConcurrency;
 public sealed class StructuredReduceJob<T> : OwnedStructuredJob<T>
 {
     private readonly IReadOnlyCollection<Func<IStructuredResourceGroup, Task<T>>> fns;
+    private readonly CancellationTokenSource cancellationTokenSource;
     private readonly Func<T, T, T?> reduce;
     private readonly Context context;
 
-    public StructuredReduceJob(IReadOnlyCollection<Func<IStructuredResourceGroup, Task<T>>> fns, Func<T, T, T?> reduce, Context context, ConcurrentMapReduce<T> @this) : base(@this, context)
+    public StructuredReduceJob(IReadOnlyCollection<Func<IStructuredResourceGroup, Task<T>>> fns, Func<T, T, T?> reduce, Context context, ConcurrentMapReduce<T> @this) : base(@this)
     {
         this.fns = fns;
         this.reduce = reduce;
         this.context = context;
+        this.cancellationTokenSource = context.CancellationTokenSource!;
     }
 
     protected override Task AddConcurrentWork(StructuredResourceGroup resourceGroup)
@@ -39,9 +41,9 @@ public sealed class StructuredReduceJob<T> : OwnedStructuredJob<T>
                 result = reduce(r, result!);
             }
         }
-        catch (Exception exception)
+        catch
         {
-            CancelAfter(exception, resourceGroup);
+            cancellationTokenSource.Cancel();
             throw;
         }
         finally

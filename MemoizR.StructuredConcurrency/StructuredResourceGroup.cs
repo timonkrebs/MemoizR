@@ -4,18 +4,13 @@ public sealed class StructuredResourceGroup : IStructuredResourceGroup
 {
     private readonly List<object> resources = new();
     private readonly Lock mutex = new();
-    private readonly CancellationTokenSource cancellationTokenSource;
 
     public CancellationToken Token { get; }
 
     public StructuredResourceGroup(CancellationToken token)
     {
-        cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(token);
-        Token = cancellationTokenSource.Token;
+        Token = token;
     }
-
-    // Stops the children of this group, but nothing else in the context.
-    internal void Cancel() => cancellationTokenSource.Cancel();
 
     public void AddResource(IDisposable resource)
     {
@@ -64,7 +59,6 @@ public sealed class StructuredResourceGroup : IStructuredResourceGroup
                 (exceptions ??= new()).Add(ex);
             }
         }
-        cancellationTokenSource.Dispose();
         if (exceptions != null)
         {
             throw new AggregateException(exceptions);

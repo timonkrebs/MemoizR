@@ -6,12 +6,14 @@ public sealed class StructuredResultsJob<T> : OwnedStructuredJob<ConcurrentDicti
 {
     private readonly IReadOnlyCollection<Func<IStructuredResourceGroup, Task<T>>> fns;
     private readonly Context context;
+    private readonly CancellationTokenSource cancellationTokenSource;
 
-    public StructuredResultsJob(IReadOnlyCollection<Func<IStructuredResourceGroup, Task<T>>> fns, Context context, ConcurrentMap<T> @this) : base(@this, context)
+    public StructuredResultsJob(IReadOnlyCollection<Func<IStructuredResourceGroup, Task<T>>> fns, Context context, ConcurrentMap<T> @this) : base(@this)
     {
         this.fns = fns;
         this.context = context;
         this.result = new();
+        this.cancellationTokenSource = context.CancellationTokenSource!;
     }
 
     protected override Task AddConcurrentWork(StructuredResourceGroup resourceGroup)
@@ -35,9 +37,9 @@ public sealed class StructuredResultsJob<T> : OwnedStructuredJob<ConcurrentDicti
         {
             result!.TryAdd(i, await x(resourceGroup));
         }
-        catch (Exception exception)
+        catch
         {
-            CancelAfter(exception, resourceGroup);
+            cancellationTokenSource.Cancel();
             throw;
         }
         AccumulateSourcesAndObservers(scope);

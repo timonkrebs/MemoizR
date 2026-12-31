@@ -99,20 +99,19 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
     very end: its patches stay until then, and both would be visible.
   - The run sees the `AsyncLocal` values (`CultureInfo.CurrentCulture`, `Activity.Current`, the current
     user) of the write that has opened the debounce, no longer those of the last one.
-- A memo, `ConcurrentMap`, `ConcurrentMapReduce` or `ConcurrentRace` that reads a node of another
-  `MemoFactory` throws an `InvalidOperationException`. (If a child of a map, reduction or race reads it,
-  that comes within an `AggregateException`.) The node cannot tell its reader about a change, so a memo
-  kept an outdated value until something else made it run again. A race runs on every `Get` and was up to
-  date, but whoever cached its result was not. Unlike other exceptions, this one does not give way to the
-  last good value: every `Get` runs the computation again and throws, also that of a memo in between, for
-  as long as it reads such a node. Nor does it cancel what else is running in the factory, only the other
-  children of the same map, reduction or race. `CreateOptimistic` throws right away if its source belongs
-  to another factory. Share a context by key (`new MemoFactory("sharedKey")`), or wrap the read in
-  `Untrack` of the reader's factory if a snapshot is enough. `CreateReaction` can depend on nodes of other
-  factories, now also on a single one. (What the body of a `CreateAdvancedReaction` reads there is only a
-  snapshot.) But if a memo throws, the action of a `CreateReaction` on it does not run, and the body of a
-  `CreateAdvancedReaction` gets the exception from its read. `Resume` passes the exception on, and so does
-  `Transition.Settled` if a write of the transition reaches the memo.
+- `Get` of a memo, `ConcurrentMap`, `ConcurrentMapReduce` or `ConcurrentRace` that reads a node of
+  another `MemoFactory` throws an `InvalidOperationException` (its stack trace shows that read). The node
+  cannot tell its reader about a change, so a memo kept an outdated value until something else made it run
+  again. A race runs on every `Get` and was up to date, but whoever cached its result was not. The
+  computation itself still runs to its end, and so does another one that reads its value, but the `Get` of
+  that throws as well. (In a race, only what is read before it has a winner counts.) `CreateOptimistic`
+  throws right away if its source belongs to another factory. Share a context by key
+  (`new MemoFactory("sharedKey")`), or wrap the read in `Untrack` of the reader's factory if a snapshot is
+  enough. `CreateReaction` can depend on nodes of other factories, now also on a single one. (What the body
+  of a `CreateAdvancedReaction` reads there is only a snapshot.) But the action of a `CreateReaction` does
+  not run on a memo whose `Get` throws, and the body of a `CreateAdvancedReaction` gets the exception from
+  its read. `Resume` passes the exception on, and so does `Transition.Settled` if a write of the transition
+  reaches the memo.
 - `Transition.Settled` can throw where it used to complete, and with it `ActionRun.Settled` and
   `await using (factory.BeginTransition())`: if the run of a memo, map or reduction that a reaction reads
   ends with an `OperationCanceledException`. That can come from `Cancel()`, from another map, reduction or

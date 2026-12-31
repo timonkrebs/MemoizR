@@ -1,3 +1,5 @@
+using System.Runtime.ExceptionServices;
+
 namespace MemoizR;
 
 // The flow-state installation every lock-engine evaluation performs around its computation:
@@ -55,6 +57,8 @@ internal readonly struct CaptureFrame
     {
         return new(context, scope, node, branchAware);
     }
+
+    internal ExceptionDispatchInfo? ForeignRead => reader.ForeignRead;
 
     // The value is there. What reads from now on is no part of the computation any more.
     internal void EndComputation()
