@@ -404,8 +404,9 @@ public abstract class SignalHandlR : IMemoHandlR
     // fault (null when none); the caller then stays un-committed so a later pass retries it --
     // and a reaction additionally reports the fault to its stabilization listeners, because no
     // commit will follow (ADR 0007). Faults are suppressed here (not thrown) so one bad parent
-    // does not abort the scan of the others. Only the scan is shared -- the commit that follows
-    // differs per node type, so it stays at the call site.
+    // does not abort the scan of the others, unless it has read a node of another context: that
+    // marks THIS node dirty, too. Only the scan is shared -- the commit that follows differs per
+    // node type, so it stays at the call site.
     internal async Task<Exception?> ScanParentsForDirty()
     {
         Exception? parentFault = null;
@@ -413,11 +414,18 @@ public abstract class SignalHandlR : IMemoHandlR
         {
             if (source is IMemoizR memoizR)
             {
-                var update = memoizR.UpdateIfNecessary(); // UpdateIfNecessary can change our state
-                await update.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                if (!update.IsCompletedSuccessfully)
+                try
                 {
-                    parentFault ??= update.Exception?.InnerException ?? new TaskCanceledException(update);
+                    await memoizR.UpdateIfNecessary().ConfigureAwait(false); // UpdateIfNecessary can change our state
+                }
+                catch (Exception exception)
+                {
+                    parentFault ??= exception;
+                    // Our last good value must not hide that one, so run into it as well.
+                    if (ForeignNodeException.IsBehind(exception))
+                    {
+                        stateCell.InvalidateFromParent(CacheState.CacheDirty);
+                    }
                 }
             }
 

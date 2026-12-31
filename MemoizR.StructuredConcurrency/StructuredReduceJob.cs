@@ -41,7 +41,7 @@ public sealed class StructuredReduceJob<T> : OwnedStructuredJob<T>
                 result = reduce(r, result!);
             }
         }
-        catch
+        catch (Exception exception) when (!ForeignNodeException.IsBehind(exception))
         {
             cancellationTokenSource.Cancel();
             throw;

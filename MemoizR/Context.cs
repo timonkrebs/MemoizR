@@ -526,7 +526,7 @@ public class Context
     {
         if (ReaderOfAnotherContext is { CanBeObserved: true })
         {
-            throw new InvalidOperationException(
+            throw new ForeignNodeException(
                 "A computation read a node that belongs to another MemoFactory. That node cannot tell it " +
                 "about a change, so it, or whoever reads it, would keep an outdated value. Create nodes " +
                 "that must depend on each other from one factory, or share a context by key " +

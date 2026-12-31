@@ -602,7 +602,27 @@ public class TransitionTests
         slow.Proceed();
 
         var aggregate = await Assert.ThrowsAsync<AggregateException>(() => t.Settled);
-        Assert.IsType<TaskCanceledException>(Assert.Single(aggregate.InnerExceptions));
+        Assert.IsAssignableFrom<OperationCanceledException>(Assert.Single(aggregate.InnerExceptions));
+        GC.KeepAlive(r);
+    }
+
+    // A timeout of HttpClient looks like a cancellation, except for the message.
+    [Fact(Timeout = 10000)]
+    public async Task Transition_OverAReactionWhoseSourceTimedOut_FaultsSettledWithThatException()
+    {
+        var f = new MemoFactory();
+        var s = f.CreateSignal(1);
+        var m = f.CreateMemoizR(async () => await s.Get() == 1 ? 1 : throw new TaskCanceledException("It took too long."));
+        var shown = 0;
+        var r = f.BuildReaction().CreateReaction(m, v => Volatile.Write(ref shown, v));
+        await TestHelpers.WaitForConvergenceAsync(() => Volatile.Read(ref shown) == 1 && !r.IsPendingSnapshot);
+
+        var t = f.BeginTransition();
+        await s.Set(2);
+        t.Dispose();
+
+        var aggregate = await Assert.ThrowsAsync<AggregateException>(() => t.Settled);
+        Assert.Equal("It took too long.", Assert.Single(aggregate.InnerExceptions).Message);
         GC.KeepAlive(r);
     }
 

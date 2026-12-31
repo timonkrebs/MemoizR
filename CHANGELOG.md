@@ -101,18 +101,23 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
     user) of the write that has opened the debounce, no longer those of the last one.
 - A memo, `ConcurrentMap`, `ConcurrentMapReduce` or `ConcurrentRace` that reads a node of another
   `MemoFactory` throws an `InvalidOperationException`. (If a child of a map, reduction or race reads it,
-  that comes within an `AggregateException`. And like every child that fails, it also cancels all other
-  maps, reductions and races that are running in its factory.) The node cannot tell its reader about a
-  change, so a memo kept an outdated value until something else made it run again. A race runs on every
-  `Get` and was up to date, but whoever cached its result was not. `CreateOptimistic` throws right away
-  if its source belongs to another factory. Share a context by key (`new MemoFactory("sharedKey")`), or
-  wrap the read in `Untrack` of the reader's factory if a snapshot is enough. (If a computation does
-  several reads in parallel, one of another factory can slip through.) `CreateReaction` can depend on
-  nodes of other factories, now also on a single one. (What the body of a `CreateAdvancedReaction` reads
-  there is only a snapshot.) But a reaction on a memo that throws just does not run. `Resume` passes the
-  exception on, and so does `Transition.Settled` if a write of the transition reaches the memo.
-- `Transition.Settled`, and with it `await using (factory.BeginTransition())`, can throw where it used to
-  complete: if a map that a reaction reads is cut short, by `Cancel()` or because another map has failed
+  that comes within an `AggregateException`.) The node cannot tell its reader about a change, so a memo
+  kept an outdated value until something else made it run again. A race runs on every `Get` and was up to
+  date, but whoever cached its result was not. Unlike other exceptions, this one does not give way to the
+  last good value: every `Get` runs the computation again and throws, also that of a memo in between, for
+  as long as it reads such a node. Nor does it cancel what else is running in the factory.
+  `CreateOptimistic` throws right away if its source belongs to another factory. Share a context by key
+  (`new MemoFactory("sharedKey")`), or wrap the read in `Untrack` of the reader's factory if a snapshot is
+  enough. (If a computation does several reads in parallel, one of another factory can slip through.)
+  `CreateReaction` can depend on nodes of other factories, now also on a single one. (What the body of a
+  `CreateAdvancedReaction` reads there is only a snapshot.) But if a memo throws, the action of a
+  `CreateReaction` on it does not run, and the body of a `CreateAdvancedReaction` gets the exception from
+  its read. `Resume` passes the exception on, and so does `Transition.Settled` if a write of the transition
+  reaches the memo.
+- `Transition.Settled` can throw where it used to complete, and with it `ActionRun.Settled` and
+  `await using (factory.BeginTransition())`: if the run of a memo, map or reduction that a reaction reads
+  ends with an `OperationCanceledException`. That can come from `Cancel()`, from another map, reduction or
+  race of the factory that has failed, or from the computation itself, like a timeout of `HttpClient`
   (see below).
 - `Untrack` of an async body without a result covers all of it, no longer only what comes before its
   first `await`. A memo that depended on something only through the rest no longer does.
@@ -191,10 +196,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   other was computing; both then hung for good, and so did everybody else who read these memos. If a
   reaction had started the action, a write threw as long as another read or write of the body was still
   running.
-- A reaction took a source for unchanged if that had been cut short while the reaction was checking it,
-  by `Cancel()` or because another map had failed. `Transition.Settled` completed although the
-  reaction was still showing the old value. It now faults, but not if there is a memo in between, which
-  goes on serving its last good value.
+- A reaction took a source for unchanged if its run had ended with an `OperationCanceledException` while
+  the reaction was checking it. `Transition.Settled` completed although the reaction was still showing the
+  old value. It now faults with that exception. (But if there is a memo in between that reads nothing else
+  that was written, this one goes on serving its last good value, and `Settled` completes.)
 - A reaction missed a write if its clock (`AddTimeProvider`) refused the timer of the debounce, and all of
   them if the debounce was too long for a timer (over 49 days). It now runs without the debounce.
 - Debounced reaction updates no longer capture the scheduling thread's SynchronizationContext for their continuation, so creating a reaction (or setting a signal) on a UI thread no longer evaluates the dependency graph on that thread (#13)

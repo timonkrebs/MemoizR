@@ -64,12 +64,197 @@ public class MemoFactoryTests
             await AssertRefused(f.CreateConcurrentMapReduce(_ => read()).Get);
             await AssertRefused(f.CreateConcurrentRace<int, int>(read, (_, v) => Task.FromResult(v)).Get);
         }
+    }
 
-        static async Task AssertRefused(Func<Task> get)
+    // It has lost already, so nobody needs what it reads.
+    [Fact(Timeout = 10000)]
+    public async Task Race_WhoseLoserReadsANodeOfAnotherFactory_KeepsItsWinner()
+    {
+        var f = new MemoFactory();
+        var s = new MemoFactory().CreateSignal(1);
+        var isRunning = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hasLost = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var race = f.CreateConcurrentRace<int, int>(async () => 0, async (_, _) =>
         {
-            var e = await Record.ExceptionAsync(get);
-            Assert.Contains("belongs to another MemoFactory", e is AggregateException ? e.InnerException!.Message : e?.Message);
+            await isRunning.Task;
+            return 10;
+        }, async (group, _) =>
+        {
+            using var registration = group.Token.Register(hasLost.SetResult);
+            isRunning.SetResult();
+            await hasLost.Task;
+            return await s.Get();
+        });
+
+        Assert.Equal(10, await race.Get());
+    }
+
+    // After any other error, a node that has a last good value goes on serving it. Only its first reader
+    // hears of the error, or nobody if that is a memo. This time, the value would stay outdated for good.
+    [Theory(Timeout = 10000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Computation_ReadingANodeOfAnotherFactoryLater_IsRefusedUntilAnInputChanges(bool isReadFromTheTop)
+    {
+        var f = new MemoFactory();
+        var detailed = f.CreateSignal(false);
+        var s = new MemoFactory().CreateSignal(10);
+        Func<Func<Task<int>>, Func<Task<int>>>[] kinds =
+        [
+            read => f.CreateMemoizR(read).Get,
+            read =>
+            {
+                var map = f.CreateConcurrentMap(_ => read());
+                return async () => (await map.Get()).Single();
+            },
+            read => f.CreateConcurrentMapReduce(_ => read()).Get,
+            // The other branch goes on until it is stopped.
+            read => f.CreateConcurrentRace<int, int>(async () => 0, (_, _) => read(), async (group, _) =>
+            {
+                await Task.Delay(Timeout.Infinite, group.Token);
+                return 0;
+            }).Get
+        ];
+        // Each kind over each, and two memos on top.
+        var nodes = kinds.SelectMany(_ => kinds, (lower, upper) =>
+        {
+            var first = lower(async () => await detailed.Get() ? await s.Get() : 0);
+            var second = upper(first);
+            var third = kinds[0](second);
+            return new[] { first, second, third, kinds[0](third) };
+        }).SelectMany(x => x).ToArray();
+        if (isReadFromTheTop)
+        {
+            Array.Reverse(nodes);
         }
+        await AssertAllServe(0);
+
+        await detailed.Set(true);
+        foreach (var get in nodes.Concat(nodes))
+        {
+            await AssertRefused(get);
+        }
+
+        await detailed.Set(false);
+        await AssertAllServe(0);
+
+        async Task AssertAllServe(int expected)
+        {
+            foreach (var get in nodes)
+            {
+                Assert.Equal(expected, await get());
+            }
+        }
+    }
+
+    // Nothing tells the computation when that read is no longer refused.
+    [Fact(Timeout = 10000)]
+    public async Task Computation_WithAnUntrackedReadThatIsRefused_RecoversAlongWithIt()
+    {
+        var f = new MemoFactory();
+        var (detailed, own) = (f.CreateSignal(false), f.CreateSignal(10));
+        var s = new MemoFactory().CreateSignal(1);
+        var inner = f.CreateMemoizR(async () => await detailed.Get() ? await s.Get() : 0);
+        var m = f.CreateMemoizR(async () => await own.Get() + await f.Untrack(inner.Get));
+        var top = f.CreateMemoizR(async () => await m.Get());
+        Assert.Equal(10, await top.Get());
+
+        await detailed.Set(true);
+        await own.Set(20);
+        await AssertRefused(top.Get);
+        await AssertRefused(top.Get);
+
+        await detailed.Set(false);
+        Assert.Equal(20, await top.Get());
+    }
+
+    // The value from before the refusal must not come back with the next error of another kind.
+    [Fact(Timeout = 10000)]
+    public async Task Computation_FailingOnceBeforeTheReadThatIsRefused_IsRefusedAgain()
+    {
+        var f = new MemoFactory();
+        var detailed = f.CreateSignal(false);
+        var s = new MemoFactory().CreateSignal(10);
+        var isOffline = false;
+        var m = f.CreateMemoizR(async () =>
+        {
+            var isDetailed = await detailed.Get();
+            if (isOffline)
+            {
+                throw new TimeoutException();
+            }
+            return isDetailed ? await s.Get() : 0;
+        });
+        await m.Get();
+        await detailed.Set(true);
+        await AssertRefused(m.Get);
+
+        isOffline = true;
+        await Assert.ThrowsAsync<TimeoutException>(m.Get);
+        isOffline = false;
+        await AssertRefused(m.Get);
+    }
+
+    [Fact(Timeout = 10000)]
+    public async Task Computation_WrappingTheRefusalInAnErrorOfItsOwn_IsRefusedUntilAnInputChanges()
+    {
+        var f = new MemoFactory();
+        var detailed = f.CreateSignal(false);
+        var s = new MemoFactory().CreateSignal(10);
+        var m = f.CreateMemoizR(async () =>
+        {
+            try
+            {
+                return await detailed.Get() ? await s.Get() : 0;
+            }
+            catch (Exception e)
+            {
+                throw new FormatException("wrapped", e);
+            }
+        });
+        await m.Get();
+
+        await detailed.Set(true);
+        await Assert.ThrowsAsync<FormatException>(m.Get);
+        await Assert.ThrowsAsync<FormatException>(m.Get);
+        await detailed.Set(false);
+        Assert.Equal(0, await m.Get());
+
+        // A map collects the errors of its children, and that one need not be the first.
+        Assert.True(ForeignNodeException.IsBehind(new AggregateException(new FormatException(), new ForeignNodeException(""))));
+    }
+
+    [Theory(Timeout = 10000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Reaction_OnAMemoThatReadsANodeOfAnotherFactoryLater_PassesTheRefusalOn(bool hasAMemoInBetween)
+    {
+        var f = new MemoFactory();
+        var detailed = f.CreateSignal(false);
+        var s = new MemoFactory().CreateSignal(10);
+        var memo = f.CreateMemoizR(async () => await detailed.Get() ? await s.Get() : 0);
+        var shown = -1;
+        var r = f.BuildReaction().CreateReaction(
+            hasAMemoInBetween ? f.CreateMemoizR(async () => await memo.Get()) : memo,
+            v => Volatile.Write(ref shown, v));
+        await TestHelpers.WaitForConvergenceAsync(() => Volatile.Read(ref shown) == 0 && !r.IsPendingSnapshot);
+
+        var transition = f.BeginTransition();
+        await detailed.Set(true);
+        transition.Dispose();
+        await AssertRefused(() => transition.Settled);
+        r.Pause();
+        await AssertRefused(r.Resume);
+
+        await detailed.Set(false);
+        await r.Resume();
+        Assert.Equal(0, await memo.Get());
+    }
+
+    private static async Task AssertRefused(Func<Task> get)
+    {
+        var e = await Record.ExceptionAsync(get);
+        Assert.Contains("belongs to another MemoFactory", (e as AggregateException)?.Flatten().InnerException?.Message ?? e?.Message);
     }
 
     // Its view is a memo and would refuse, too. But if only a reaction reads that, nobody hears of it.

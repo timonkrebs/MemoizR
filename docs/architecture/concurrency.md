@@ -113,9 +113,10 @@ for its reader in the scope of its *own* context, so it could never tell a compu
 about a change. A memo, map, reduction or race that reads such a node therefore gets an
 `InvalidOperationException` (`Context.RejectReaderOfAnotherContext`), unless the read is wrapped in
 `Untrack` of the reader's factory. (One that runs next to another read of the same computation, or on a
-flow that does not inherit the `ExecutionContext`, can slip through.) Only a reaction can depend on
-nodes of another factory: `CreateReaction` names them, so it registers with them itself. What the body
-of an `AdvancedReaction` or the action of a `Reaction` reads there is a snapshot.
+flow that does not inherit the `ExecutionContext`, can slip through.) Unlike other errors, this one does
+not give way to the last good value (§6.4). Only a reaction can depend on nodes of another factory:
+`CreateReaction` names them, so it registers with them itself. What the body of an `AdvancedReaction` or
+the action of a `Reaction` reads there is a snapshot.
 
 ---
 
@@ -229,7 +230,7 @@ stateDiagram-v2
     CacheCheck --> Evaluating : recompute needed (BeginEvaluation, NO gen++)
     CacheDirty --> Evaluating : recompute (BeginEvaluation, NO gen++)
     Evaluating --> CacheDirty : Stale mid-recompute (Invalidate, gen++) — or paused (Force, gen++), Execute threw (Fail, gen++)
-    Evaluating --> CacheCheck : recompute threw (Fail, gen++) — CacheDirty before the first success or on outdated inputs
+    Evaluating --> CacheCheck : recompute threw (Fail, gen++) — CacheDirty without a good value (§6.4) or on outdated inputs
     Evaluating --> CacheClean : TryCommitClean — ONLY if generation unchanged and no read replaced
     CacheCheck --> CacheClean : parent-check found no change — TryCommitClean, same condition
     CacheClean --> CacheClean : redundant commit (newer evaluation already committed)
@@ -243,7 +244,7 @@ Who writes the state, and under what:
 | Transition | API | Generation | Caller / lock context |
 |---|---|---|---|
 | escalate (Stale) | `Invalidate(s)` | **always `gen++`**, even when suppressed | `Set` cascade, renotify; under `Context.Lock` (§5), inside `gate` (and `staleLock` for reactions); straight to `CacheDirty` after a failed run (§6.4) |
-| diamond down-link | `InvalidateFromParent(s)` | **no bump** | a parent's `MarkObserversDirty` after recomputing to a changed value |
+| diamond down-link | `InvalidateFromParent(s)` | **no bump** | a parent's `MarkObserversDirty` after recomputing to a changed value; the node's own parent scan, after certain faults of a parent (§6.4, §6.5) |
 | begin pull | `BeginPull()` | snapshot returned, no bump | a memo's `UpdateIfNecessary`; observers may settle on the answer from here on (§6.3) |
 | begin recompute | `BeginEvaluation()` | snapshot returned, no bump | node's own `Update`, under mutex + ContextLock; starts the record of its reads (§6.5) |
 | unconditional set | `Force(s)` | `gen++` | constructor, pause path |
@@ -495,6 +496,14 @@ the source that failed nor runs it again. What only earlier failed runs have rea
 run reads something new, so a memo that keeps failing on nodes of its own does not collect them. The
 next success drops the rest.
 
+One error does not pass like that: a node of another factory was read (§1). If the last good value took
+its place, only the first reader would hear of it, and nobody at all if that is a memo, because a parent
+scan swallows a fault. So a node that fails with it has no good value any more: it stays dirty, as before
+its first success, and every `Get` runs it again. A parent scan that runs into it marks its own node
+dirty. That one then runs as well, and fails with the same error, or it catches that. (So at the end of a
+chain of n memos, the first `Get` runs the one at its start n times, and every later one once. If maps
+read it on several paths, every `Get` runs it for each of them.)
+
 Two gaps remain. If the run that reads something new fails before it gets to a source that only an
 earlier failed run had read, a write to that source goes unnoticed. And a memo whose very first run
 fails or is canceled before it has read anything is subscribed to nothing, so only a `Get` can bring
@@ -546,7 +555,8 @@ nobody. So the evaluation also records which source it got a fault from and how 
 has published by then (`RecordFault`), and this record outlives the commit: the parent scan consults
 it as well. Only the node that got the fault is affected. To every other observer an equal value
 remains no change. The first value a node ever publishes marks its observers in any case, `default(T)`
-included: whoever has settled before it did so on a fault.
+included: whoever has settled before it did so on a fault. The same goes for the first one after the read
+of a node of another factory (§6.4).
 
 A commit on outdated inputs still counts, so whoever waits for the evaluation is released, and it is
 not treated like a refused one (§6.3) because there is nothing to announce: a write would have changed
@@ -756,6 +766,10 @@ still holds that scope, weakly: in a reduction, a garbage collection then ends t
 The exception/cancellation rule: any child fault cancels the
 whole resource group, the join is still awaited, and the faults are rethrown **aggregated**
 (`AggregateException`), never half-observed.
+
+One fault does not cancel it: the child has read a node of another factory (§1). The group shares its
+token with the whole context, so this would also cut short whoever depends on the map, and that would go
+on serving its last good value. (The branches of a race have a token of their own, so they are stopped.)
 
 `ConcurrentRace` opts out of the commit protocol: it recomputes on every `Get`, so a clobbered
 `Clean` can never produce a stale read — the simplest possible exemption from §6. All it keeps is

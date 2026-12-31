@@ -81,8 +81,15 @@ public sealed class StructuredRaceJob<T, R> : StructuredJobBase<T>, IDisposable
                     result = candidate;
                     innerCancellationTokenSource.Cancel();
                 }
-                catch
+                catch (Exception exception)
                 {
+                    // Decides the race like a winner: it stops the other branches, but nothing else.
+                    if (ForeignNodeException.IsBehind(exception) && Interlocked.CompareExchange(ref winClaimed, 1, 0) == 0)
+                    {
+                        innerCancellationTokenSource.Cancel();
+                        throw;
+                    }
+
                     // A loser that faults (including via cancellation) after a winner was
                     // claimed must not turn the completed race into a failure; propagate only
                     // while no winner exists. Keyed off the win latch itself -- not a flag set

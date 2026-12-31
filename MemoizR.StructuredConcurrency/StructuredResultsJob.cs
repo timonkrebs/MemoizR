@@ -37,7 +37,7 @@ public sealed class StructuredResultsJob<T> : OwnedStructuredJob<ConcurrentDicti
         {
             result!.TryAdd(i, await x(resourceGroup));
         }
-        catch
+        catch (Exception exception) when (!ForeignNodeException.IsBehind(exception))
         {
             cancellationTokenSource.Cancel();
             throw;
