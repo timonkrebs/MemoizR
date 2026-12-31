@@ -387,7 +387,7 @@ public class Context
     // CancellationTokenSource lives exactly as long as the evaluation tree (created at depth 0,
     // torn down when the last overlapping evaluation exits). Used only by the entry points that
     // resolve-or-pin the ambient scope via GetOrCreateScope; the reaction's debounced/Resume paths
-    // own or conditionally tear down a scope of their own, so they keep their bespoke wrappers.
+    // own a scope and tear it down, so they keep their bespoke wrappers.
     internal async Task<TResult> EvaluateUnderLockAsync<TResult>(AsyncLock mutex, Func<Task<TResult>> evaluate)
     {
         var scope = GetOrCreateScope();
@@ -421,20 +421,6 @@ public class Context
             await update();
             return true;
         });
-
-    // Pins a scope to the current async flow if it has none yet. Returns whether a scope was
-    // created: a caller that pairs this with CleanScope must only clean up when it created the
-    // scope, otherwise it destroys a live scope an enclosing evaluation on the same flow is
-    // still using (its dependency capture would silently resolve to a fresh empty scope).
-    internal bool CreateNewScopeIfNeeded()
-    {
-        if (AsyncLocalScope.Value != 0)
-        {
-            return false;
-        }
-        MintAndPinScope(LockForNewScope());
-        return true;
-    }
 
     // Pins a scope if needed and returns it. Used by the Get slow paths; the resolution is
     // lock-free (ConcurrentDictionary), so this is cheap even under cross-flow contention.

@@ -76,7 +76,7 @@ classDiagram
     }
     class Context {
         +ReactionScope per async flow
-        ~CreateNewScopeIfNeeded()
+        ~GetOrCreateScope()
         ~ForceNewScope()
         ~CleanScope()
         ~CheckDependenciesTheSame()
@@ -127,23 +127,22 @@ Concurrency in MemoizR is organized around **async flows**, not threads. A flow 
 continuations descending from one logical operation; work hops threads freely across `await`.
 Flow identity is carried by `AsyncLocal<double>` keys:
 
-- `Context.CreateNewScopeIfNeeded()` pins a scope to the current flow if it has none and reports
-  whether it created one — **only the creator cleans up** (`CleanScope`), because a flow can be
-  shared by an enclosing evaluation whose scope must survive nested calls (e.g. `Resume()` inside
-  a memo's fn).
+- `Context.GetOrCreateScope()` pins a scope to the current flow if it has none, so a nested `Get` shares
+  that of the computation around it.
 - `Context.ForceNewScope()` unconditionally mints a fresh scope — used by structured-concurrency
-  children that must *not* share their parent's dependency capture (§10).
+  children that must *not* share their parent's dependency capture (§10), and by every update of a
+  reaction. That includes one that a computation resumes: the reaction is no part of that, and can write
+  what it could write at the top level. **Only the creator cleans up** (`CleanScope`).
 - `Context.ForgetScope()` leaves the flow without one — used by the body of an action, which is no part
   of the evaluation that has started it and can read in parallel.
 - `Untrack` leaves the flow of its body without one, too (`Context.LeaveScope`): whatever that reads gets
   a scope of its own, as at the top level, and what the computation reads meanwhile stays tracked. But
   the body is still inside the computation. Until that is over, a scope that a read or a write creates in
   there gets its `ContextLock`, so a `Set` throws if the signal belongs to the same context (§8). A flow
-  remembers only the lock of the scope that it has left last, though. So a `Set` goes through where a
-  computation of another context in there has left its scope as well: in the `Untrack` of a memo that the
-  body reads, or in what a reaction that is resumed in a computation reads of a third context. (`Untrack`
-  changes nothing if a computation of another context calls it: that needs its scope for its own reads,
-  and what it reads of this context is not tracked anyway, §1.)
+  remembers only the lock of the scope that it has left last, though. So if the body reads a memo of
+  another context, and that calls `Untrack` itself, a `Set` goes through in there. (`Untrack` changes
+  nothing if a computation of another context calls it: that needs its scope for its own reads, and what
+  it reads of this context is not tracked anyway, §1.)
 - What a computation has started can go on after it, with the key of the scope still on its flow. From
   then on, every read there forgets the scope (`Context.CheckReader`), even if another computation around
   it is still running: of two memos that are computed in parallel, one would take the other for a source.
@@ -857,9 +856,10 @@ Design points, each pinned by a test:
   (`Reaction_ExecutionsNeverOverlap_UnderConcurrentSets`).
 - **Pause/Resume**: `isPaused` is a `volatile bool` checked twice in `Update` (before and after
   `BeginEvaluation`, because it can flip between them); a paused update parks the state at
-  `Dirty`. `Resume` runs the pending update inline under mutex + ContextLock and cleans up only
-  a scope it created — calling it from inside an active evaluation must not destroy the
-  enclosing flow's scope (`Reaction_ResumeInsideActiveEvaluation_DoesNotDestroyEnclosingScope`).
+  `Dirty`. `Resume` runs the pending update inline under mutex + ContextLock, on a scope of its own: a
+  computation that calls it keeps its scope
+  (`Reaction_ResumeInsideActiveEvaluation_DoesNotDestroyEnclosingScope`), and what it reads meanwhile does
+  not get mixed up with what the reaction reads (`Memo_ReadingWhileItResumesAReaction_KeepsItsSource`).
 - **Executor marshalling**: `Execute` is enqueued to the supplied `IExecutor` (a UI
   `SynchronizationContext` wrapped by `AddSynchronizationContext`, a `DedicatedThreadExecutor`,
   or a custom seat — the SE-0392 analog, [ADR 0005](../adr/0005-custom-executors.md)); its
@@ -887,7 +887,7 @@ Design points, each pinned by a test:
 | I8 | Lock handoff never corrupts the releasing flow's scope | `ReleaseWaiters` leaves `AsyncLocal` alone (§8) | `ReleasingFlow_DoesNotCorruptScope…` |
 | I9 | No lock-order cycles, except for the ones in §9 | child→parent mutexes, down-paths take monitors only and never two `Context.Lock`s, monitors never await (§9) | Coyote, suite under load, `Reactions_OnEachOthersFactory…` |
 | I10 | Join is the barrier: post-`WhenAll` reads need no locks | fork/join (§10) | structured suite |
-| I11 | Scopes are cleaned up only by their creator | `CreateNewScopeIfNeeded` → `bool` (§2) | `Reaction_ResumeInsideActiveEvaluation…` |
+| I11 | Scopes are cleaned up only by their creator | `CleanScope` only after `ForceNewScope` (§2) | `Reaction_ResumeInsideActiveEvaluation…` |
 | I12 | Reaction side effects are ordered per node | reaction mutex (§11) | `Reaction_ExecutionsNeverOverlap…` |
 | I13 | Without further writes the graph comes to rest | a replaced read keeps a node dirty but schedules nothing (§6.5) | `ReplacedReadTests` |
 | I14 | No captured read, no other write and no reaction it starts meets a write halfway | `Context.Mark` (§5) | `AtomicWriteTests` |

@@ -59,16 +59,16 @@ public abstract class ReactionBase : SignalHandlR, IMemoizR, IDisposable
             // Resume(): the action may marshal through the builder's SynchronizationContext,
             // but the graph is evaluated on a fresh worker-owned scope -- mirroring the
             // debounced update path.
-            await Task.Run(() => RunResumeUpdate(detachedScope: true));
+            await Task.Run(RunResumeUpdate);
             return;
         }
 
-        await RunResumeUpdate(detachedScope: false);
+        await RunResumeUpdate();
     }
 
     protected virtual bool ResumeOnDetachedScope => false;
 
-    private async Task RunResumeUpdate(bool detachedScope)
+    private async Task RunResumeUpdate()
     {
         // A resume update is in-flight work like any debounced update: a paused reaction's
         // invalidations already drained the counter (their updates parked out), so without
@@ -79,7 +79,7 @@ public abstract class ReactionBase : SignalHandlR, IMemoizR, IDisposable
         }
         try
         {
-            await RunResumeUpdateCore(detachedScope);
+            await RunResumeUpdateCore();
         }
         finally
         {
@@ -90,7 +90,7 @@ public abstract class ReactionBase : SignalHandlR, IMemoizR, IDisposable
         }
     }
 
-    private async Task RunResumeUpdateCore(bool detachedScope)
+    private async Task RunResumeUpdateCore()
     {
         // Serialize like the debounced update path: the node mutex ensures only one update of
         // this reaction runs at a time (Resume vs concurrent debounced updates -- without it, a
@@ -100,24 +100,12 @@ public abstract class ReactionBase : SignalHandlR, IMemoizR, IDisposable
         // correctness comes from the CacheStateCell generation guard plus the whole-array swaps
         // behind the IMemoHandlR setters (see ADR 0001/0002). Like the debounced path, the
         // reaction body must not call Signal.Set on its own flow (exclusive-inside-upgradeable
-        // is rejected by the lock). Only clean up the flow scope if this call owns it -- an
-        // attached Resume can run inside an active evaluation whose scope must survive; a
-        // detached Resume always owns its forced scope. The local is a strong root for the
-        // weakly-registered scope: it keeps the held lock's identity stable for the whole
-        // update (a collected scope would resurrect with a fresh, free ContextLock).
-        ReactionScope scope;
-        bool createdScope;
-        if (detachedScope)
-        {
-            scope = Context.ForceNewScope();
-            createdScope = true;
-        }
-        else
-        {
-            createdScope = Context.CreateNewScopeIfNeeded();
-            scope = Context.ReactionScope;
-        }
-
+        // is rejected by the lock). Like that path, it also has a scope of its own: a computation
+        // can resume several reactions in parallel, and must not lose its own scope over it. The
+        // local is a strong root for the weakly-registered scope: it keeps the held lock's identity
+        // stable for the whole update (a collected scope would resurrect with a fresh, free
+        // ContextLock).
+        var scope = Context.ForceNewScope();
         try
         {
             using (await mutex.LockAsync())
@@ -136,10 +124,7 @@ public abstract class ReactionBase : SignalHandlR, IMemoizR, IDisposable
         }
         finally
         {
-            if (createdScope)
-            {
-                Context.CleanScope();
-            }
+            Context.CleanScope();
             GC.KeepAlive(scope);
         }
     }
@@ -291,8 +276,8 @@ public abstract class ReactionBase : SignalHandlR, IMemoizR, IDisposable
     }
 
     // The IMemoizR fan-in (a parent scanning this reaction) reaches the locked update through the
-    // shared scaffold. The reaction's OWN debounced/Resume paths do not: they own or conditionally
-    // tear down a scope of their own, which this GetOrCreateScope-based helper does not model.
+    // shared scaffold. The reaction's OWN debounced/Resume paths do not: they own a scope and tear it
+    // down, which this GetOrCreateScope-based helper does not model.
     Task IMemoizR.UpdateIfNecessary()
     {
         return Context.UpdateUnderLockAsync(mutex, UpdateIfNecessary);

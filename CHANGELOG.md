@@ -202,6 +202,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   So far, the reaction followed some of what the lambda read after that by chance, above all on a UI
   thread, and a memo that was read there could lose its sources. A memo that the lambda has begun to read
   before that still does if the reaction ends first, see docs/architecture/concurrency.md §2.
+- A reaction of `CreateAdvancedReaction` that was resumed by a computation, or by what one had left behind,
+  shared the scope of that. If two were resumed at the same time, or if the computation went on reading
+  meanwhile, one of them lost sources: a memo then kept an outdated value, and a reaction did not run
+  again.
 - With every run of a reaction that depends on nodes of another factory, that factory kept about 100
   bytes per such node for good.
 - Memos that had been dropped stayed among the observers of their sources. If a memo creates others

@@ -4,7 +4,7 @@ using xRetry.v3;
 namespace MemoizR.Tests;
 
 // Contracts of the per-flow scope machinery (Context.GetOrCreateScope / ReactionScope /
-// CreateNewScopeIfNeeded / CleanScope / PruneDeadScopes): scope identity within a flow,
+// CleanScope / PruneDeadScopes): scope identity within a flow,
 // throwaway scopes for unpinned flows, resurrection of a collected scope under a still-pinned
 // key, and boundedness of the registry. The whole locking design hangs off scope identity, so
 // these pin it directly rather than through graph behavior.
@@ -72,8 +72,7 @@ public class ContextScopeTests
     {
         var ctx = new Context();
 
-        Assert.True(ctx.CreateNewScopeIfNeeded());
-        var original = ctx.ReactionScope;
+        var original = ctx.GetOrCreateScope();
         ctx.CleanScope();
 
         // The flow's key is still pinned but the entry is gone: accesses must mint a fresh,
