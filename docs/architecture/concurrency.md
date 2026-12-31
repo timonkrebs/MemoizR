@@ -138,17 +138,17 @@ Flow identity is carried by `AsyncLocal<double>` keys:
 - `Untrack` leaves the flow of its body without one, too (`Context.LeaveScope`): whatever that reads gets
   a scope of its own, as at the top level, and what the computation reads meanwhile stays tracked. But
   the body is still inside the computation. Until that is over, a scope that a read or a write creates in
-  there gets its `ContextLock`, so a `Set` throws if the signal belongs to the same context (§8). A flow
-  remembers only the lock of the scope that it has left last, though. So if the body reads a memo of
-  another context, and that calls `Untrack` itself, a `Set` goes through in there. (`Untrack` changes
-  nothing if a computation of another context calls it: that needs its scope for its own reads, and what
-  it reads of this context is not tracked anyway, §1.)
+  there gets its `ContextLock`, so a `Set` throws if the signal belongs to the same context (§8). That
+  also holds in a memo of another context that the body reads, and in the body of an `Untrack` of that:
+  a flow remembers the locks of all the scopes that it has left. (`Untrack` changes nothing if a
+  computation of another context calls it: that needs its scope for its own reads, and what it reads of
+  this context is not tracked anyway, §1.)
 - What a computation has started can go on after it, with the key of the scope still on its flow. From
   then on, every read there forgets the scope (`Context.CheckReader`), even if another computation around
   it is still running: of two memos that are computed in parallel, one would take the other for a source.
   So a computation that waits for what an inner one has left behind does not hear of a change to what that
-  reads. (A write keeps the scope, and throws while a computation around it is still running there. In an
-  `Untrack`, or in a memo of another context that is read there, it goes through.) An `async` lambda in
+  reads. (A write keeps the scope, and throws while a computation around it is still running there. It can
+  go through in an `Untrack`, or in a memo of another context that is read there.) An `async` lambda in
   `CreateReaction` is left behind, too: what it reads after the first `await` that has to wait is no part
   of the reaction. (A `Set` there still throws until the update has ended.)
 - Until the computation is over, the reads of such work are like any other parallel reads of it (§9). And

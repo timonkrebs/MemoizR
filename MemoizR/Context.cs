@@ -449,10 +449,19 @@ public class Context
 
     // For a scope that is only created because the flow has none, or no longer. An Untrack has none, but
     // until the computation around it is over, it is still inside of that, and a Set has to throw.
-    private AsyncAsymmetricLock LockForNewScope() =>
-        Untracked.Value is { Computation: not { IsOver: true } } body && body.Context == this ? body.ContextLock : new();
+    private AsyncAsymmetricLock LockForNewScope()
+    {
+        var body = Untracked.Value;
+        while (body != null && (body.Context != this || body.Computation is { IsOver: true }))
+        {
+            body = body.Outer;
+        }
+        return body?.ContextLock ?? new();
+    }
 
-    private sealed record UntrackedBody(Context Context, AsyncAsymmetricLock ContextLock, LockEngineReader? Computation);
+    // A computation of another context in there can call Untrack itself, so the bodies nest.
+    private sealed record UntrackedBody(
+        Context Context, AsyncAsymmetricLock ContextLock, LockEngineReader? Computation, UntrackedBody? Outer);
 
     private void RegisterScope(double key, ReactionScope scope)
     {
@@ -687,7 +696,7 @@ public class Context
     // of its own, and what the computation reads meanwhile stays tracked.
     private void LeaveScope()
     {
-        Untracked.Value = new(this, ReactionScope.ContextLock, LockEngineFlow.Reader.Value);
+        Untracked.Value = new(this, ReactionScope.ContextLock, LockEngineFlow.Reader.Value, Untracked.Value);
         AsyncLocalScope.Value = 0;
     }
 }

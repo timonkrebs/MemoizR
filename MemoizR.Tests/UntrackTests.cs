@@ -175,11 +175,13 @@ public class UntrackTests
         Assert.Equal(2, await m.Get());
     }
 
-    // That is a part of the outer computation, even after an Untrack of its own.
+    // That is a part of the outer computation, even after an Untrack of its own, or in one.
     [Theory(Timeout = 10000)]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Untrack_DoesNotAllowAWrite_OfAComputationOfAnotherFactory(bool isReduction)
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Untrack_DoesNotAllowAWrite_OfAComputationOfAnotherFactory(bool isReduction, bool isInAnUntrackOfThat)
     {
         var f = new MemoFactory();
         var other = new MemoFactory();
@@ -194,7 +196,7 @@ public class UntrackTests
         async Task<int> Write()
         {
             other.Untrack(() => 0);
-            await s.Set(2);
+            await (isInAnUntrackOfThat ? other.Untrack(() => s.Set(2)) : s.Set(2));
             return 0;
         }
     }
