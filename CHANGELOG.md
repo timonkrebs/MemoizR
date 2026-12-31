@@ -99,22 +99,21 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
     very end: its patches stay until then, and both would be visible.
   - The run sees the `AsyncLocal` values (`CultureInfo.CurrentCulture`, `Activity.Current`, the current
     user) of the write that has opened the debounce, no longer those of the last one.
-- `Get` of a memo, `ConcurrentMap`, `ConcurrentMapReduce` or `ConcurrentRace` that reads a node of
-  another `MemoFactory` throws an `InvalidOperationException` (its stack trace shows that read). The node
-  cannot tell its reader about a change, so a memo kept an outdated value until something else made it run
-  again. A race runs on every `Get` and was up to date, but whoever cached its result was not. The
-  computation itself still runs to its end, and so does another one that reads its value, but the `Get` of
-  that throws as well. (In a race, only what is read before it has a winner counts, so whether it throws can
-  depend on the timing.) If the computation fails after that read, the exception also takes the place of its
-  last good value, and whoever returns a fallback for the error is refused, too. `CreateOptimistic`
-  throws right away if its source belongs to another factory. Share a context by key
+- `Get` of a memo, `ConcurrentMap`, `ConcurrentMapReduce` or `ConcurrentRace` that reads a node of another
+  `MemoFactory` throws an `InvalidOperationException` (its stack trace shows that read). The node cannot
+  tell its reader about a change, so a memo kept an outdated value until something else made it run again.
+  A race runs on every `Get` and was up to date, but whoever cached its result was not. The computation
+  itself still runs to its end, and so does another one that reads its value, but the `Get` of that throws
+  as well. (In a race, only what is read before it has a winner counts, so whether it throws can depend on
+  the timing.) If the computation fails after that read, its reader gets the error and not this exception.
+  `CreateOptimistic` throws right away if its source belongs to another factory. Share a context by key
   (`new MemoFactory("sharedKey")`), or wrap the read in `Untrack` of the reader's factory if a snapshot is
-  enough. `CreateReaction` can depend on nodes of other factories, now also on a single one. (What the body
-  of a `CreateAdvancedReaction` reads there is only a snapshot.) But the action of a `CreateReaction` does
-  not run on a memo whose `Get` throws, and the body of a `CreateAdvancedReaction` gets the exception from
-  its read. `Resume` passes the exception on, and so does `Transition.Settled` if a write of the transition
-  reaches the memo. (`CreateAsyncEnumerableExperimental` over such a memo just waits, as over any memo whose
-  `Get` throws.)
+  enough. `CreateReaction` can depend on nodes of other factories, now also on a single one. (What the
+  body of a `CreateAdvancedReaction` reads there is only a snapshot.) But the action of a `CreateReaction`
+  does not run on a memo whose `Get` throws, and the body of a `CreateAdvancedReaction` gets the exception
+  from its read. `Resume` passes the exception on, and so does `Transition.Settled` if a write of the
+  transition reaches the reaction. (`CreateAsyncEnumerableExperimental` over such a memo just waits, as
+  over any memo whose `Get` throws.)
 - `Transition.Settled` can throw where it used to complete, and with it `ActionRun.Settled` and
   `await using (factory.BeginTransition())`: if the run of a memo, map or reduction that a reaction reads
   ends with an `OperationCanceledException`. That can come from `Cancel()`, from another map, reduction or
@@ -125,7 +124,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - Flows that share a factory get in each other's way less once that has been busy. Every `Get` that has
   to compute registers its flow with the context, and used to count all registered flows on that
   occasion, which takes every lock of the table. After some thousand of them, four flows that each write
-  and read a chain of ten memos of their own needed more than twice as long as now.
+  and read a chain of ten memos of their own needed about twice as long as now.
 
 ### Fixed
 - A latent permanent-staleness hole in the lock-based engine — surfaced by the actor-engine work

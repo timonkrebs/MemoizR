@@ -568,18 +568,6 @@ public abstract class MemoHandlR<T> : SignalHandlR
             : StampEvidence.UnverifiableEvidence, changed ? previous.Changes + 1 : previous.Changes, previous.Publications + 1, foreignRead);
     }
 
-    // After a failed run. If that has read a node of another context (foreignRead), no write of the node makes
-    // us run again, so the last good value would stay for good. Nobody gets that any more, until a run
-    // succeeds.
-    internal void RefuseLastValue(ExceptionDispatchInfo? foreignRead)
-    {
-        if (foreignRead != null && ForeignRead == null)
-        {
-            PublishValueWithStamps(Value, StampCapture.Empty, changed: true, foreignRead: foreignRead);
-            MarkObserversDirty();
-        }
-    }
-
     internal MemoHandlR(Context context) : base(context)
     {
     }

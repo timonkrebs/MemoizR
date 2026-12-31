@@ -22,22 +22,16 @@ internal static class LockEngineFlow
     // exception.
     internal static void HandOver(ExceptionDispatchInfo? foreignRead)
     {
-        if (!TakeOver(foreignRead))
+        if (foreignRead == null)
         {
-            foreignRead?.Throw();
+            return;
         }
-    }
-
-    // For whoever gets the error of a source that has read such a node. A computation takes the exception over
-    // all the same: even if it catches the error, what it does then depends on that node.
-    internal static bool TakeOver(ExceptionDispatchInfo? foreignRead)
-    {
-        if (Reader.Value is not { IsOver: false, CanBeObserved: true } reader)
+        if (Reader.Value is { IsOver: false, CanBeObserved: true } reader)
         {
-            return false;
+            reader.ForeignRead ??= foreignRead;
+            return;
         }
-        reader.ForeignRead ??= foreignRead;
-        return true;
+        foreignRead.Throw();
     }
 }
 

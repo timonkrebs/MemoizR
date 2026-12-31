@@ -120,12 +120,9 @@ action, and a reaction. (Only what is read before the computation is over counts
 has a winner. So for a slow branch, and for work that nobody waits for, this can depend on the timing. And
 a read on a flow that does not inherit the `ExecutionContext` slips through.)
 
-If the computation fails after such a read, its reader gets that error, as always. But from then on the
-exception takes the place of the last good value until the computation succeeds, because no write of the
-other node would make it run again. A computation that gets the error takes the exception over as well,
-even if it catches the error and returns a fallback, because that can be up to the other node, too. (A map
-or a reduction does not always get the error: if that comes from another one, it can be canceled instead,
-§10. Then it keeps its last good value, like after any other error.)
+A run that fails has no value that could carry the exception. So everything goes on as after any other
+error: the reader gets that error, a cached node serves its last good value until the next write, and a
+computation that catches the error keeps its fallback. A write to the other node replaces neither of them.
 
 Only a reaction can depend on nodes of another factory: `CreateReaction` names them, so it registers with
 them itself. What the body of an `AdvancedReaction` or the action of a `Reaction` reads there is a
@@ -278,7 +275,7 @@ Who writes the state, and under what:
 | Transition | API | Generation | Caller / lock context |
 |---|---|---|---|
 | escalate (Stale) | `Invalidate(s)` | **always `gen++`**, even when suppressed | `Set` cascade, renotify; under `Context.Lock` (§5), inside `gate` (and `staleLock` for reactions); straight to `CacheDirty` after a failed run (§6.4) |
-| diamond down-link | `InvalidateFromParent(s)` | **no bump** | a parent's `MarkObserversDirty` after recomputing to a changed value, or once nobody gets its last good one any more (§1); the node's own parent scan, after certain faults of a parent (§6.5) |
+| diamond down-link | `InvalidateFromParent(s)` | **no bump** | a parent's `MarkObserversDirty` after recomputing to a changed value; the node's own parent scan, after certain faults of a parent (§6.5) |
 | begin pull | `BeginPull()` | snapshot returned, no bump | a memo's `UpdateIfNecessary`; observers may settle on the answer from here on (§6.3) |
 | begin recompute | `BeginEvaluation()` | snapshot returned, no bump | node's own `Update`, under mutex + ContextLock; starts the record of its reads (§6.5) |
 | unconditional set | `Force(s)` | `gen++` | constructor, pause path |
@@ -794,9 +791,9 @@ a `Set`.
 The exception/cancellation rule: any child fault cancels the
 whole resource group, the join is still awaited, and the faults are rethrown **aggregated**
 (`AggregateException`), never half-observed. The group has the token of the context, so the fault also
-reaches whatever else is being computed there: another map or reduction ends with a
-`TaskCanceledException` if one of its functions has not started yet or looks at the token. Like after any
-other error, it then serves its last good value until the next write.
+reaches whatever else is being computed there: another map or reduction ends with an
+`OperationCanceledException` if one of its functions has not started yet or looks at the token. Like after
+any other error, it then serves its last good value until the next write.
 
 `ConcurrentRace` opts out of the commit protocol: it recomputes on every `Get`, so a clobbered
 `Clean` can never produce a stale read — the simplest possible exemption from §6. All it keeps is

@@ -152,7 +152,6 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
                             // fallback is outdated.
                             Context.MarkStampCaptureUnverifiable(scope.CurrentReaction);
                             (scope.CurrentReaction as SignalHandlR)?.stateCell.RecordFault(this);
-                            LockEngineFlow.TakeOver(ForeignRead);
                             throw;
                         }
                     }
@@ -304,7 +303,6 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
                 ReplaceFailedReads(reads);
             }
             FailEvaluation(token, hasComputedOnce ? CacheState.CacheCheck : CacheState.CacheDirty);
-            RefuseLastValue(frame.ForeignRead);
             throw;
         }
         finally

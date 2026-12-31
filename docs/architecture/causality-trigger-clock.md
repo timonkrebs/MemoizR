@@ -118,7 +118,8 @@ below follows from choosing the safe direction:
      caller that catches the fault and publishes a fallback would otherwise publish evidence
      silently omitting a real control-flow dependency
      (`CaughtFaultedDependency_MakesTheCallerUnverifiable`);
-   - a **read of a node of another context** leaves nothing in the capture that speaks for that node
+   - a **read of a node of another context** by a memo, map, reduction or race leaves nothing in the
+     capture that speaks for that node
      (`NodeThatIsRefused_AndAReactionThatCatchesTheRefusal_ClaimNoStamp`). Nobody gets such a value out
      of the graph either (`docs/architecture/concurrency.md` §1).
    For mid-evaluation `Set`s the same write refused the Clean commit, so the next recompute

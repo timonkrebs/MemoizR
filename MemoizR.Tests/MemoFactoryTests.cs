@@ -261,125 +261,118 @@ public class MemoFactoryTests
         Assert.Equal(30, await top.Get());
     }
 
-    // The last good value would never be replaced: the node that the failed run has read tells nobody.
+    // A run that fails has no value that somebody could refuse, so the last one serves on.
     [Theory(Timeout = 10000)]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task Computation_FailingAfterTheReadThatIsRefused_HasNoLastGoodValueAnyMore(bool isRefusedBefore)
+    public async Task Computation_FailingAfterTheReadThatIsRefused_KeepsItsLastValue(bool isRefusedBefore)
     {
         var f = new MemoFactory();
         var (detailed, own) = (f.CreateSignal(false), f.CreateSignal(1));
         var s = new MemoFactory().CreateSignal(10);
-        var failsAt = "";
-        void FailAt(string place)
-        {
-            if (failsAt == place)
-            {
-                throw new TimeoutException();
-            }
-        }
+        var fails = false;
         var m = f.CreateMemoizR(async () =>
         {
-            FailAt("the beginning");
             var details = await own.Get() > 0 && await detailed.Get() ? await s.Get() : 0;
-            FailAt("the end");
-            return details;
+            return fails ? throw new TimeoutException() : details;
         });
-        await m.Get();
+        Assert.Equal(0, await m.Get());
         await detailed.Set(true);
         if (isRefusedBefore)
         {
             await AssertRefused(m.Get);
         }
 
-        foreach (var place in new[] { "the end", "the beginning" })
+        fails = true;
+        await own.Set(2);
+        await Assert.ThrowsAsync<TimeoutException>(m.Get);
+        if (isRefusedBefore)
         {
-            failsAt = place;
-            await own.Set(await own.Get() + 1);
-            await Assert.ThrowsAsync<TimeoutException>(m.Get);
             await AssertRefused(m.Get);
         }
-
-        failsAt = "";
-        await detailed.Set(false);
-        Assert.Equal(0, await m.Get());
-    }
-
-    // Even if a computation catches the failure: what it does then depends on that node, too.
-    [Fact(Timeout = 10000)]
-    public async Task Computation_OverOneThatFailsAfterTheReadThatIsRefused_IsRefusedAsWell()
-    {
-        var f = new MemoFactory();
-        var detailed = f.CreateSignal(false);
-        var s = new MemoFactory().CreateSignal(10);
-        Func<Func<Task<int>>, Func<Task<int>>>[] readers =
-        [
-            read => f.CreateMemoizR(read).Get,
-            read => f.CreateMemoizR(f.CreateMemoizR(read).Get).Get,
-            read => f.CreateMemoizR(async () => await detailed.Get() ? await read() : 0).Get,
-            read => f.CreateMemoizR(async () =>
-            {
-                try
-                {
-                    return await read();
-                }
-                catch (Exception)
-                {
-                    return -1;
-                }
-            }).Get
-        ];
-        var nodes = KindsOfNodes(f).SelectMany(_ => readers, (kind, reader) => reader(kind(async () =>
-            await detailed.Get() ? throw new TimeoutException($"{await s.Get()}") : 0))).ToArray();
-        foreach (var get in nodes)
+        else
         {
-            Assert.Equal(0, await get());
+            Assert.Equal(0, await m.Get());
         }
 
-        await detailed.Set(true);
-        foreach (var get in nodes)
-        {
-            await Assert.ThrowsAnyAsync<Exception>(get);
-            await AssertRefused(get);
-        }
-
-        await detailed.Set(false);
-        foreach (var get in nodes)
-        {
-            Assert.Equal(0, await get());
-        }
-    }
-
-    // It has read the last good value while that was still one, and no write has reached it since.
-    [Fact(Timeout = 10000)]
-    public async Task Computation_OverOneThatFailsAfterTheReadThatIsRefused_WhileItIsRunning_IsRefusedAsWell()
-    {
-        var f = new MemoFactory();
-        var (own, s) = (f.CreateSignal(1), new MemoFactory().CreateSignal(10));
-        var detailed = false;
-        var race = f.CreateConcurrentRace<bool, int>(async () => 0, async (_, _) => detailed);
-        var isPositive = f.CreateMemoizR(async () => await own.Get() > 0);
-        var checksTheRace = f.CreateMemoizR(async () => await isPositive.Get() && await race.Get());
-        var failing = f.CreateMemoizR(async () => await race.Get() ? throw new TimeoutException($"{await s.Get()}") : 0);
-        var gate = new RecomputeGate();
-        gate.Arm();
-        var m = f.CreateMemoizR(async () =>
-        {
-            var value = await failing.Get();
-            await gate.PauseIfArmedAsync();
-            return value;
-        });
-        await checksTheRace.Get();
-        var beforeIt = m.Get();
-        await gate.ReadDone;
-
-        detailed = true;
-        await own.Set(2);
-        await checksTheRace.Get();
-        await Assert.ThrowsAsync<TimeoutException>(failing.Get);
-        gate.Proceed();
-        Assert.Equal(0, await beforeIt);
+        fails = false;
+        await own.Set(3);
         await AssertRefused(m.Get);
+    }
+
+    // The exception belongs to the value of the run before, and nobody reads that here.
+    [Fact(Timeout = 10000)]
+    public async Task Computation_CatchingTheErrorOfOneThatWasRefusedBefore_KeepsItsFallback()
+    {
+        var f = new MemoFactory();
+        var fails = f.CreateSignal(false);
+        var s = new MemoFactory().CreateSignal(10);
+        foreach (var kind in KindsOfNodes(f))
+        {
+            await fails.Set(false);
+            var read = kind(async () => await fails.Get() ? throw new TimeoutException() : await s.Get());
+            await AssertRefused(read);
+
+            await fails.Set(true);
+            var withFallback = f.CreateMemoizR(() => WithFallback(read, _ => -1));
+            Assert.Equal(-1, await withFallback.Get());
+            Assert.Equal(-1, await withFallback.Get());
+        }
+    }
+
+    // Everybody gets the same as if the node were one of the reader's own factory. Only the first to ask
+    // meets the error of a cached node, so every reader is the first one once.
+    [Theory(Timeout = 10000)]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public async Task Computation_FailingAfterTheReadThatIsRefused_IsLikeAnyOtherThatFails(int first)
+    {
+        var f = new MemoFactory();
+        var expected = await AnswersBeforeDuringAndAfterAFailure(f, f, first);
+        Assert.Equal(expected, await AnswersBeforeDuringAndAfterAFailure(new MemoFactory(), new MemoFactory(), first));
+    }
+
+    private static async Task<List<string>> AnswersBeforeDuringAndAfterAFailure(MemoFactory f, MemoFactory other, int first)
+    {
+        var (fails, s) = (f.CreateSignal(false), other.CreateSignal(10));
+        var readers = KindsOfNodes(f)
+            .Select(kind => kind(async () => await fails.Get() ? throw new TimeoutException($"{await s.Get()}") : 0))
+            .Select(read => (Func<Task<int>>[])
+            [
+                read,
+                f.CreateMemoizR(read).Get,
+                f.CreateMemoizR(() => WithFallback(read, _ => -1)).Get,
+                f.CreateMemoizR(async () => await fails.Get() ? await read() : 0).Get,
+                f.CreateMemoizR(async () => await fails.Get() ? await WithFallback(read, _ => -1) : 0).Get
+            ])
+            .SelectMany(x => x.Skip(first).Concat(x.Take(first)))
+            .ToArray();
+
+        var answers = new List<string>();
+        foreach (var value in new[] { false, true, false })
+        {
+            await fails.Set(value);
+            foreach (var get in readers.Concat(readers))
+            {
+                answers.Add(await WithFallback(async () => $"{await get()}", e => e.GetType().Name));
+            }
+        }
+        return answers;
+    }
+
+    private static async Task<T> WithFallback<T>(Func<Task<T>> read, Func<Exception, T> fallback)
+    {
+        try
+        {
+            return await read();
+        }
+        catch (Exception e)
+        {
+            return fallback(e);
+        }
     }
 
     // Each run of it cancels whatever else is running in the factory, so a Get must not start another one.
@@ -404,7 +397,7 @@ public class MemoFactoryTests
         });
         var values = other.Get();
         await gate.ReadDone;
-        await AssertRefused(failing.Get);
+        Assert.Equal([0], await failing.Get());
         gate.Proceed();
         Assert.Equal([1], await values);
     }
@@ -426,22 +419,21 @@ public class MemoFactoryTests
         Assert.Equal(0, await m.Get());
     }
 
+    // A race runs on every Get, so it can fail without a write.
     [Fact(Timeout = 10000)]
-    public async Task Memo_OverARaceThatFailsAfterSuchAReadTheNextTime_IsRefused()
+    public async Task Memo_OverARaceThatFailsAfterSuchAReadTheNextTime_KeepsItsValue()
     {
         var f = new MemoFactory();
-        var (own, s) = (f.CreateSignal(1), new MemoFactory().CreateSignal(0));
+        var s = new MemoFactory().CreateSignal(10);
         var fails = false;
         var race = f.CreateConcurrentRace<int, int>(async () => 0, async (_, x) =>
             fails ? throw new TimeoutException($"{await s.Get()}") : x);
-        var isPositive = f.CreateMemoizR(async () => await own.Get() > 0);
-        var m = f.CreateMemoizR(async () => await isPositive.Get() ? await race.Get() : -1);
+        var m = f.CreateMemoizR(async () => await race.Get());
         Assert.Equal(0, await m.Get());
 
         fails = true;
-        await own.Set(2);
-        await Assert.ThrowsAnyAsync<Exception>(m.Get);
-        await AssertRefused(m.Get);
+        await Assert.ThrowsAnyAsync<Exception>(race.Get);
+        Assert.Equal(0, await m.Get());
     }
 
     // The value is cached like any other, so this takes no longer than without the refusal.
@@ -483,20 +475,14 @@ public class MemoFactoryTests
     }
 
     [Theory(Timeout = 10000)]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public async Task Reaction_OnAMemoThatReadsANodeOfAnotherFactoryLater_PassesTheRefusalOn(bool hasAMemoInBetween, bool fails)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Reaction_OnAMemoThatReadsANodeOfAnotherFactoryLater_PassesTheRefusalOn(bool hasAMemoInBetween)
     {
         var f = new MemoFactory();
         var detailed = f.CreateSignal(false);
         var s = new MemoFactory().CreateSignal(10);
-        var memo = f.CreateMemoizR(async () =>
-        {
-            var details = await detailed.Get() ? await s.Get() : 0;
-            return fails && details > 0 ? throw new TimeoutException() : details;
-        });
+        var memo = f.CreateMemoizR(async () => await detailed.Get() ? await s.Get() : 0);
         var shown = -1;
         var r = f.BuildReaction().CreateReaction(
             hasAMemoInBetween ? f.CreateMemoizR(async () => await memo.Get()) : memo,
