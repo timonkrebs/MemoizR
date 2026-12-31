@@ -66,6 +66,61 @@ public class MemoFactoryTests
         }
     }
 
+    // While a memo is publishing its value, nothing is capturing on the scope of the computation that reads
+    // it. Every now and then, a read next to that got through, and its value stayed outdated for good.
+    [Theory(Timeout = 10000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Computation_ReadingANodeOfAnotherFactory_WhileAMemoPublishesItsValue_IsRefused(bool isInUntrackOfThat)
+    {
+        var (f, other) = (new MemoFactory(), new MemoFactory());
+        var (s, isInParallel) = (f.CreateSignal(1), f.CreateSignal(false));
+        var foreign = other.CreateSignal(10);
+        var comparison = new RecomputeGate();
+        var published = f.CreateMemoizR(async () =>
+        {
+            await s.Get();
+            return new SlowToCompare(comparison);
+        });
+        var m = f.CreateMemoizR(async () =>
+        {
+            if (!await isInParallel.Get())
+            {
+                await published.Get();
+                return 0;
+            }
+            var publishing = Task.Run(() => published.Get());
+            await comparison.ReadDone;
+            try
+            {
+                return await (isInUntrackOfThat ? other.Untrack(foreign.Get) : foreign.Get());
+            }
+            finally
+            {
+                comparison.Proceed();
+                await publishing;
+            }
+        });
+        Assert.Equal(0, await m.Get());
+
+        comparison.Arm();
+        await s.Set(2);
+        await isInParallel.Set(true);
+        await AssertRefused(m.Get);
+    }
+
+    [Sendable]
+    private sealed class SlowToCompare(RecomputeGate comparison)
+    {
+        public override bool Equals(object? obj)
+        {
+            comparison.PauseIfArmedAsync().Wait();
+            return true;
+        }
+
+        public override int GetHashCode() => 0;
+    }
+
     // It has lost already, so nobody needs what it reads.
     [Fact(Timeout = 10000)]
     public async Task Race_WhoseLoserReadsANodeOfAnotherFactory_KeepsItsWinner()
@@ -288,7 +343,7 @@ public class MemoFactoryTests
         Assert.Equal(22, await m.Get());
     }
 
-    // The memo is capturing on the same flow meanwhile, but it is not the one that reads.
+    // A memo that is computed there meanwhile does not change that.
     [Fact(Timeout = 10000)]
     public async Task Computation_CanReadANodeOfAnotherFactoryUntracked_WhileAMemoIsComputedThere()
     {
@@ -313,9 +368,9 @@ public class MemoFactoryTests
         Assert.Equal(11, await m.Get());
     }
 
-    // A computation has started some work that goes on after it. While that work reads a memo of its own
-    // factory, something is capturing on the scope it has inherited, but nothing depends on its reads.
-    // That holds even if it had begun with the memo while the computation was still running.
+    // A computation has started some work that goes on after it. Nothing depends on what that reads. That
+    // holds even if the work has begun with a memo (own) while the computation was still running, and what
+    // this memo reads (source) is being computed on the scope of the work.
     [Theory(Timeout = 10000)]
     [InlineData(false)]
     [InlineData(true)]
@@ -403,21 +458,26 @@ public class MemoFactoryTests
     }
 
     // What the body reads on its own is a snapshot, as it is in an action. Refusing it would silence
-    // the reaction, because only Resume and Transition.Settled pass its exceptions on.
+    // the reaction, because only Resume and Transition.Settled pass its exceptions on. What it reads
+    // afterwards has to stay tracked: those snapshots are taken without a scope.
     [Fact(Timeout = 10000)]
-    public async Task Reaction_WhoseBodyReadsANodeOfAnotherFactory_StillRuns()
+    public async Task Reaction_WhoseBodyReadsNodesOfAnotherFactory_StillRuns()
     {
         var f = new MemoFactory();
-        var s = new MemoFactory().CreateSignal(1);
+        var other = new MemoFactory();
+        var s = other.CreateSignal(1);
+        var m = other.CreateMemoizR(async () => await s.Get() * 10);
+        var race = other.CreateConcurrentRace(async () => 100, async (_, factor) => await s.Get() * factor);
         var own = f.CreateSignal(10);
-        var seen = (Own: 0, Other: 0);
-        var r = f.BuildReaction().CreateAdvancedReaction(async () => seen = (await own.Get(), await s.Get()));
-        await TestHelpers.WaitForConvergenceAsync(() => seen == (10, 1));
+        var seen = (Other: 0, Own: 0);
+        var r = f.BuildReaction().CreateAdvancedReaction(async () =>
+            seen = (await s.Get() + await m.Get() + (await race.GetWithEvidence()).Value, await own.Get()));
+        await TestHelpers.WaitForConvergenceAsync(() => seen == (111, 10));
 
         await s.Set(2);
         await own.Set(20);
-        await TestHelpers.WaitForConvergenceAsync(() => seen == (20, 2));
-        Assert.Equal((20, 2), seen);
+        await TestHelpers.WaitForConvergenceAsync(() => seen == (222, 20));
+        Assert.Equal((222, 20), seen);
         GC.KeepAlive(r);
     }
 
@@ -446,6 +506,65 @@ public class MemoFactoryTests
 
         await TestHelpers.WaitForConvergenceAsync(() => seen == (10, 1));
         Assert.Equal((10, 1), seen);
+        GC.KeepAlive(r);
+    }
+
+    // The read is only a snapshot, but it is a part of the update.
+    [Fact(Timeout = 10000)]
+    public async Task Reaction_WhoseBodyReadsAMemoOfAnotherFactory_DoesNotAllowItAWrite()
+    {
+        var f = new MemoFactory();
+        var s = f.CreateSignal(1);
+        Exception? thrown = null;
+        var isIsolated = false;
+        var m = new MemoFactory().CreateMemoizR(async () =>
+        {
+            isIsolated = f.Context.IsEvaluationIsolated;
+            thrown = await Record.ExceptionAsync(() => s.Set(2));
+            return 0;
+        });
+        var hasRun = false;
+        var r = f.BuildReaction().CreateAdvancedReaction(async () =>
+        {
+            await m.Get();
+            hasRun = true;
+        });
+
+        await TestHelpers.WaitForConvergenceAsync(() => hasRun);
+        Assert.IsType<InvalidOperationException>(thrown);
+        Assert.True(isIsolated);
+        Assert.Equal(1, await s.Get());
+        GC.KeepAlive(r);
+    }
+
+    // The memo that it was computing used to take what the reaction read meanwhile for a source of its own.
+    // Here that would be a cycle.
+    [Fact(Timeout = 10000)]
+    public async Task Reaction_WhoseBodyReadsNodesOfAnotherFactoryInParallel_KeepsThemApart()
+    {
+        var other = new MemoFactory();
+        var (s, detailed) = (other.CreateSignal(1), other.CreateSignal(false));
+        var gate = new RecomputeGate();
+        gate.Arm();
+        var slow = other.CreateMemoizR(async () =>
+        {
+            await gate.PauseIfArmedAsync();
+            return await s.Get();
+        });
+        var top = other.CreateMemoizR(async () => await detailed.Get() ? await slow.Get() + 100 : 100);
+        var seen = (Slow: 0, Top: 0);
+        var r = new MemoFactory().BuildReaction().CreateAdvancedReaction(async () =>
+        {
+            var first = slow.Get();
+            await gate.ReadDone;
+            var second = await top.Get();
+            gate.Proceed();
+            seen = (await first, second);
+        });
+        await TestHelpers.WaitForConvergenceAsync(() => seen == (1, 100) && !r.IsPendingSnapshot);
+
+        await detailed.Set(true);
+        Assert.Equal(101, await top.Get());
         GC.KeepAlive(r);
     }
 

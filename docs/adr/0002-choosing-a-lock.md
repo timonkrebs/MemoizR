@@ -138,9 +138,8 @@ exactly one, applied to every access:
      (the collection's own internal synchronization — discipline (1) applied by the collection).
      Both jobs accumulate `allSources` and rewire observer links under the shared
      `OwnedStructuredJob.Lock` (`AccumulateSourcesAndObservers`). Note the *inputs* to that
-     accumulation, `ReactionScope.CurrentGets`/`CurrentGetsIndex`, are written under
-     `Context.Lock` — a different monitor — which is why those two fields are `volatile`
-     (discipline (2); see ADR 0001 rule 2).
+     accumulation, `ReactionScope.CurrentGets`/`CurrentGetsIndex`, are not written under that lock,
+     which is why those two fields are `volatile` (discipline (2); see ADR 0001 rule 2).
    - `SignalHandlR.Sources` / `Observers` are mutated and read **lock-free during normal graph
      evaluation**, which is serialized per flow by the `ContextLock`; writes are also whole-array
      swaps (an atomic reference publish). The `SignalHandlR.Lock` on the `IMemoHandlR` interface

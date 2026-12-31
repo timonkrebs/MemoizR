@@ -277,6 +277,27 @@ public class OptimisticTests
         GC.KeepAlive(r);
     }
 
+    // It is no part of the memo. That holds where a write has a scope, too.
+    [Theory(Timeout = 10000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Action_StartedByAMemo_DoesNotReadForIt(bool isTheMemoOfAnotherFactory)
+    {
+        var (f, other) = (new MemoFactory(), new MemoFactory());
+        var total = f.CreateEagerRelativeSignal(1);
+        var s = (isTheMemoOfAnotherFactory ? f : other).CreateSignal(10);
+        var add = f.CreateAction<int>((_, _) => total.Set(v => v + s.Get().Result));
+        var m = (isTheMemoOfAnotherFactory ? other : f).CreateMemoizR(async () =>
+        {
+            await add.Run(0).Completion;
+            return 0;
+        });
+
+        await m.Get();
+
+        Assert.Equal(11, await total.Get());
+    }
+
     // The body used to inherit the identity of the flow that starts the action, here an update of a
     // reaction. Its writes then counted as nested in each other, and the lock refused the second one
     // instead of letting it wait.

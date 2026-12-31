@@ -401,6 +401,40 @@ public class UntrackTests
         Assert.Equal(101, await top.Get());
     }
 
+    // The reaction keeps its scope in there, for the reads of its own factory. If the memo that it is computing
+    // shared that, this would be a cycle as well.
+    [Theory(Timeout = 10000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Untrack_InAReactionOfAnotherFactory_ReadsForNobody(bool isSynchronous)
+    {
+        var f = new MemoFactory();
+        var (s, detailed) = (f.CreateSignal(1), f.CreateSignal(false));
+        var gate = new RecomputeGate();
+        gate.Arm();
+        var slow = f.CreateMemoizR(async () =>
+        {
+            await gate.PauseIfArmedAsync();
+            return await s.Get();
+        });
+        var top = f.CreateMemoizR(async () => await detailed.Get() ? await slow.Get() + 100 : 100);
+        await top.Get();
+        var shown = 0;
+        var r = new MemoFactory().BuildReaction().CreateAdvancedReaction(async () =>
+        {
+            var computing = slow.Get();
+            await gate.ReadDone;
+            var sum = isSynchronous ? f.Untrack(() => top.Get().Result) : await f.Untrack(async () => await top.Get());
+            gate.Proceed();
+            shown = sum + await computing;
+        });
+        await TestHelpers.WaitForConvergenceAsync(() => shown == 101 && !r.IsPendingSnapshot);
+
+        await detailed.Set(true);
+        Assert.Equal(101, await top.Get());
+        GC.KeepAlive(r);
+    }
+
     // A flow has the same scope key for every factory, so the wrong one could easily take it away.
     [Theory(Timeout = 10000)]
     [InlineData(false)]

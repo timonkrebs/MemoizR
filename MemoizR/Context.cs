@@ -525,14 +525,34 @@ public class Context
         AsyncReactionScopes.TryRemove(AsyncLocalScope.Value, out _);
     }
 
-    // A node looks for its reader on the scope of its own context, so it cannot tell a computation of
-    // another one about a change: whatever that caches would stay outdated. A reaction caches nothing,
-    // and only Resume and Transition.Settled pass its exceptions on, so it just gets the value. The
-    // scope alone does not tell who is reading: if a reaction reads a memo of its own in parallel, that
-    // one is capturing there meanwhile.
-    internal void RejectReaderOfAnotherContext()
+    // Every read on a flow that has a scope goes through this first. It can take the scope away, so only an
+    // async method can call it.
+    internal void CheckReader()
     {
-        if (ReaderOfAnotherContext is { CanBeObserved: true })
+        if (!HasFlowScope || LockEngineFlow.Reader.Value is not { } reader)
+        {
+            return;
+        }
+
+        // Left behind by a computation that is over. One around that can still be running here, but it does not
+        // track this read either, not even if it waits for it: on the scope that they share, a memo that is
+        // computed here would take what the others read for its own sources.
+        if (reader.IsOver)
+        {
+            ForgetScope();
+            return;
+        }
+
+        if (reader.Context == this)
+        {
+            return;
+        }
+
+        // A node looks for its reader on the scope of its own context, so it cannot tell a computation of
+        // another one about a change: whatever that caches would stay outdated. An Untrack asks for just
+        // that, even where a Set in its body has a scope again. (Do not ask the scope who is reading. The
+        // memos that a computation reads in parallel come and go there.)
+        if (reader.CanBeObserved && Untracked.Value?.Computation != reader)
         {
             throw new ForeignNodeException(
                 "A computation read a node that belongs to another MemoFactory. That node cannot tell it " +
@@ -541,10 +561,12 @@ public class Context
                 "(new MemoFactory(\"sharedKey\")), or wrap the read in Untrack of the computation's " +
                 "factory for a deliberately untracked snapshot.");
         }
-    }
 
-    private LockEngineReader? ReaderOfAnotherContext =>
-        LockEngineFlow.Reader.Value is { } reader && reader.Context != this && reader.IsCapturing ? reader : null;
+        // A reaction caches nothing, and only Resume and Transition.Settled pass its exceptions on, so it
+        // just gets the value. But as in an Untrack, or a memo that it computes in parallel would take this
+        // read for one of its own.
+        reader.Context.LeaveScope();
+    }
 
     internal void CheckDependenciesTheSame(IMemoHandlR memoHandlR)
     {
@@ -601,12 +623,13 @@ public class Context
         return MintAndPinScope(contextLock ?? new());
     }
 
-    // For work that is no part of the evaluation that has started it: every read and write in it gets a
-    // scope of its own, as at the top level.
+    // For work that is no part of the evaluation that has started it: nothing in there reads for that, and
+    // every read and write gets a scope of its own, as at the top level.
     internal static void ForgetScope()
     {
         AsyncLocalScope.Value = 0;
         Untracked.Value = null;
+        LockEngineFlow.Reader.Value = null;
     }
 
     /// <summary>
@@ -671,8 +694,8 @@ public class Context
     }
 
     // A flow has one scope key for all contexts, so a computation of another one would no longer track its
-    // own reads either. It does not track ours anyway (RejectReaderOfAnotherContext).
-    private bool CanLeaveScope => HasFlowScope && ReaderOfAnotherContext == null;
+    // own reads either. It does not track ours anyway (CheckReader).
+    private bool CanLeaveScope => HasFlowScope && (LockEngineFlow.Reader.Value is not { } reader || reader.Context == this);
 
     // The body reads for nobody, so it has no scope, like the body of an action: whatever it reads gets one
     // of its own, and what the computation reads meanwhile stays tracked.

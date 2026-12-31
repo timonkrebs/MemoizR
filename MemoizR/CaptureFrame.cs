@@ -12,7 +12,7 @@ namespace MemoizR;
 // Restore is called from the evaluation's finally, deliberately NOT via using/Dispose: the diamond
 // marking and the trailing commit run with the previous state already restored, and the catch paths
 // must still observe the failed run's CurrentGets before the restore. (MemoBase compares the values
-// before it, with the capture switched off: what a user Equals reads is no source of the node.)
+// before it, but ends the computation first: what a user Equals reads is no source of the node.)
 internal readonly struct CaptureFrame
 {
     private readonly Context context;
@@ -54,6 +54,13 @@ internal readonly struct CaptureFrame
     internal static CaptureFrame Install(Context context, ReactionScope scope, IMemoHandlR node, bool branchAware = false)
     {
         return new(context, scope, node, branchAware);
+    }
+
+    // The value is there. What reads from now on is no part of the computation any more.
+    internal void EndComputation()
+    {
+        scope.CurrentReaction = null;
+        reader.IsOver = true;
     }
 
     internal void Restore()

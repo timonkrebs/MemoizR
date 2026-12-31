@@ -108,12 +108,11 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   as long as it reads such a node. Nor does it cancel what else is running in the factory.
   `CreateOptimistic` throws right away if its source belongs to another factory. Share a context by key
   (`new MemoFactory("sharedKey")`), or wrap the read in `Untrack` of the reader's factory if a snapshot is
-  enough. (If a computation does several reads in parallel, one of another factory can slip through.)
-  `CreateReaction` can depend on nodes of other factories, now also on a single one. (What the body of a
-  `CreateAdvancedReaction` reads there is only a snapshot.) But if a memo throws, the action of a
-  `CreateReaction` on it does not run, and the body of a `CreateAdvancedReaction` gets the exception from
-  its read. `Resume` passes the exception on, and so does `Transition.Settled` if a write of the transition
-  reaches the memo.
+  enough. `CreateReaction` can depend on nodes of other factories, now also on a single one. (What the
+  body of a `CreateAdvancedReaction` reads there is only a snapshot.) But if a memo throws, the action of
+  a `CreateReaction` on it does not run, and the body of a `CreateAdvancedReaction` gets the exception
+  from its read. `Resume` passes the exception on, and so does `Transition.Settled` if a write of the
+  transition reaches the memo.
 - `Transition.Settled` can throw where it used to complete, and with it `ActionRun.Settled` and
   `await using (factory.BeginTransition())`: if the run of a memo, map or reduction that a reaction reads
   ends with an `OperationCanceledException`. That can come from `Cancel()`, from another map, reduction or
@@ -190,6 +189,19 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   two that overlapped, the rest of it was not tracked at all. And a memo that was being computed meanwhile
   could take what the body read for a source of its own. The body now reads as if it was outside of the
   computation. What it leaves behind can also write as soon as the computation is over.
+- If the body of a reaction reads several nodes of another factory in parallel, a memo among them no
+  longer takes the others for sources of its own, which could end in a cycle as well.
+- The same happened to work that a computation had started and left behind. As soon as the computation is
+  over, that now reads for nobody. A `Set` there no longer throws just because a memo is being computed
+  next to it, unless a memo, map, reduction or race has left the work behind, and the memo next to it has
+  begun before that was over. The other side of it: a computation that waits for what an inner one has
+  left behind no longer hears of a change to what that reads, so its value stays outdated.
+- An `async` lambda in `CreateReaction` is like that after the first `await` that has to wait, because the
+  reaction does not wait for it. (Only a `Set` there still throws until the update has ended. On a UI
+  thread, one right after `await Task.Yield()` nearly always comes too early. Let an action write instead.)
+  So far, the reaction followed some of what the lambda read after that by chance, above all on a UI
+  thread, and a memo that was read there could lose its sources. A memo that the lambda has begun to read
+  before that still does if the reaction ends first, see docs/architecture/concurrency.md §2.
 - With every run of a reaction that depends on nodes of another factory, that factory kept about 100
   bytes per such node for good.
 - Memos that had been dropped stayed among the observers of their sources. If a memo creates others

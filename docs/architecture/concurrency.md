@@ -111,12 +111,13 @@ A `MemoFactory` owns one `Context`; factories constructed with the same context 
 `Context` through a static weak map, so independent factories are isolated by default. A node looks
 for its reader in the scope of its *own* context, so it could never tell a computation of another one
 about a change. A memo, map, reduction or race that reads such a node therefore gets an
-`InvalidOperationException` (`Context.RejectReaderOfAnotherContext`), unless the read is wrapped in
-`Untrack` of the reader's factory. (One that runs next to another read of the same computation, or on a
-flow that does not inherit the `ExecutionContext`, can slip through.) Unlike other errors, this one does
-not give way to the last good value (§6.4). Only a reaction can depend on nodes of another factory:
-`CreateReaction` names them, so it registers with them itself. What the body of an `AdvancedReaction` or
-the action of a `Reaction` reads there is a snapshot.
+`InvalidOperationException` (`Context.CheckReader`), unless the read is wrapped in `Untrack` of the
+reader's factory. (One on a flow that does not inherit the `ExecutionContext` slips through.) Unlike other
+errors, this one does not give way to the last good value (§6.4). Only a reaction can depend on nodes of
+another factory: `CreateReaction` names them, so it registers with them itself. What the body of an
+`AdvancedReaction` or the action of a `Reaction` reads there is a snapshot, taken as in an `Untrack` (§2).
+(On the scope of the reaction, a memo of that factory that it is computing in parallel would take it for a
+source of its own.)
 
 ---
 
@@ -138,9 +139,26 @@ Flow identity is carried by `AsyncLocal<double>` keys:
   a scope of its own, as at the top level, and what the computation reads meanwhile stays tracked. But
   the body is still inside the computation. Until that is over, a scope that a read or a write creates in
   there gets its `ContextLock`, so a `Set` throws if the signal belongs to the same context (§8). A flow
-  remembers only the lock of the scope that it has left last, though. So if the body reads a memo of
-  another context, and that calls `Untrack` itself, a `Set` goes through in there. (`Untrack` changes
-  nothing if a computation of another context calls it: that needs its scope for its own reads.)
+  remembers only the lock of the scope that it has left last, though. So a `Set` goes through where a
+  computation of another context in there has left its scope as well: in the `Untrack` of a memo that the
+  body reads, or in what a reaction that is resumed in a computation reads of a third context. (`Untrack`
+  changes nothing if a computation of another context calls it: that needs its scope for its own reads,
+  and what it reads of this context is not tracked anyway, §1.)
+- What a computation has started can go on after it, with the key of the scope still on its flow. From
+  then on, every read there forgets the scope (`Context.CheckReader`), even if another computation around
+  it is still running: of two memos that are computed in parallel, one would take the other for a source.
+  So a computation that waits for what an inner one has left behind does not hear of a change to what that
+  reads. (A write keeps the scope, and throws while a computation around it is still running there. In an
+  `Untrack`, or in a memo of another context that is read there, it goes through.) An `async` lambda in
+  `CreateReaction` is left behind, too: what it reads after the first `await` that has to wait is no part
+  of the reaction. (A `Set` there still throws until the update has ended.)
+- Until the computation is over, the reads of such work are like any other parallel reads of it (§9). And
+  a memo that it has begun to read by then shares its scope: if the computation is a memo, race or
+  reaction and ends first, that memo loses its sources and stays outdated for every reader. A reaction can
+  lose some of its own, too. The usual case is an `async` lambda in `CreateReaction` that begins with
+  `await memo.Get()`, if the memo has to wait for something. (On the thread pool, the rest of a lambda can
+  even go on before the action has returned, if rarely.) Name the memo as a dependency instead, or use
+  `CreateAdvancedReaction`, which waits for its body.
 - The `Context.ReactionScope` getter is **lock-free**: it resolves the current flow's scope from
   a `ConcurrentDictionary` of weak references (resurrecting a collected scope atomically via a
   `GetOrAdd`/`TryUpdate` loop); a flow with no pinned key gets a throwaway scope per access.
@@ -708,10 +726,10 @@ flowchart LR
   - *A dependency changes direction.* If `a` reads `b` or `b` reads `a`, depending on a signal, one flow
     can still be evaluating `b` on the old value of the signal, while another evaluates `a` on the new
     one. Each waits for the mutex of the other.
-  - *A computation reads in parallel* (`Task.WhenAll`, the branches of a `ConcurrentRace`). These reads
-    share one capture (§10), so a memo that one of them is computing can take what another reads for its
-    own source. That can leave a cycle of up-links that is not in the user's graph, and a later parent
-    scan along it waits for a mutex that its own flow holds.
+  - *A computation reads in parallel* (`Task.WhenAll`, the branches of a `ConcurrentRace`, work that it
+    does not wait for). These reads share one capture (§10), so a memo that one of them is computing can
+    take what another reads for its own source. That can leave a cycle of up-links that is not in the
+    user's graph, and a later parent scan along it waits for a mutex that its own flow holds.
 - **ContextLock acquisitions within one flow are reentrant** and therefore never self-block;
   cross-flow acquisitions target different lock instances entirely.
 - **Monitors never wrap an `await`** (the compiler rejects `await` under `lock`), so they
@@ -763,9 +781,10 @@ in the lock:
 | result | `ConcurrentDictionary.TryAdd` (index-keyed, order preserved) | folded under the job `Lock` |
 | consequence | children's `ContextLock` acquisitions are independent | children acquire the *parent's* ContextLock **reentrantly and concurrently** — the lock serializes nothing between them, but a `Set` in a child throws (§8), if the signal belongs to the same context |
 
-What a child has started but not awaited stays on the scope of that child. So everything it reads, even
-after the run, still subscribes the map or the reduction, which costs needless runs. And only the registry
-still holds that scope, weakly: in a reduction, a garbage collection then ends the guard against a `Set`.
+What a child has started but not awaited stays on the scope of that child. So until the run is over,
+everything it reads still subscribes the map or the reduction, which costs needless runs. And only the
+registry still holds that scope, weakly: in a reduction, a garbage collection then ends the guard against
+a `Set`.
 
 The exception/cancellation rule: any child fault cancels the
 whole resource group, the join is still awaited, and the faults are rethrown **aggregated**

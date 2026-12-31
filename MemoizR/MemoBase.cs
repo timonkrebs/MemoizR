@@ -74,6 +74,7 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
     internal async Task<(T Value, StampEvidence Evidence)> ReadWithEvidence(IMemoHandlR? isolatedReader)
     {
         ActorFlowGuards.RejectLockNodeReadInsideActorComputation();
+        Context.CheckReader();
 
         // An UNPINNED flow's scope would be freshly minted with CurrentReaction == null by
         // construction, so a clean read from one needs no scope at all: two volatile reads and
@@ -82,10 +83,9 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
         // returns the (value, evidence) pair of one publication -- never torn (see MemoHandlR).
         if (State == CacheState.CacheClean && !Context.HasFlowScope)
         {
-            return ValueAndEvidence;
+            return ReadFor(isolatedReader);
         }
 
-        Context.RejectReaderOfAnotherContext();
         var scope = Context.GetOrCreateScope();
         if (State == CacheState.CacheClean && scope.CurrentReaction == null)
         {
@@ -266,7 +266,7 @@ public abstract class MemoBase<T> : MemoHandlR<T>, IMemoizR, IStampedGetR<T>
             // nodes, too. ValuesEqual itself can be costly (sequence comparisons), so skip it when
             // nobody is listening. Our first value is news even if it is default(T): whoever has
             // settled without one did so on our fault.
-            scope.CurrentReaction = null;
+            frame.EndComputation();
             changed = Observers.Length > 0 && (!hasGoodValue || !ValuesEqual(oldValue, newValue));
             hasGoodValue = true;
             // Publish the value with the joined captured stamps in one box swap, then Clean

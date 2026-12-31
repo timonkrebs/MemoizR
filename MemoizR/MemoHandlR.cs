@@ -582,6 +582,7 @@ public abstract class MemoHandlR<T> : SignalHandlR
     private protected async Task<(T Value, StampEvidence Evidence)> TrackDependencyAndRead()
     {
         ActorFlowGuards.RejectLockNodeReadInsideActorComputation();
+        Context.CheckReader();
 
         // An unpinned flow can have no capturing reaction (its scope would be freshly minted),
         // so the read needs no scope at all.
@@ -590,7 +591,6 @@ public abstract class MemoHandlR<T> : SignalHandlR
             return ValueAndEvidence;
         }
 
-        Context.RejectReaderOfAnotherContext();
         var scope = Context.GetOrCreateScope();
         if (scope.CurrentReaction == null)
         {

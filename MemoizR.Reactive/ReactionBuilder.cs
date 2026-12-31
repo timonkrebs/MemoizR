@@ -140,15 +140,32 @@ public sealed class ReactionBuilder
     {
         if (executor == null)
         {
-            uiAction();
+            RunLast(uiAction);
             return;
         }
 
         await ExecutorInvoke.RunAsync(executor, () =>
         {
-            uiAction();
+            RunLast(uiAction);
             return Task.CompletedTask;
         });
+    }
+
+    // What an async lambda reads after the first await that has to wait is no part of the update. On the
+    // thread of a user interface, it nearly always goes on before that has ended.
+    private static void RunLast(Action uiAction)
+    {
+        try
+        {
+            uiAction();
+        }
+        finally
+        {
+            if (LockEngineFlow.Reader.Value is { } reader)
+            {
+                reader.IsOver = true;
+            }
+        }
     }
 
     // Register one dependency in the reaction's capture: deterministic parameter-order tracking
@@ -177,8 +194,8 @@ public sealed class ReactionBuilder
         Unwrap(dependency) is SignalHandlR node && node.Context != memoFactory.Context;
 
     // A single dependency needs no scope of its own, so this is a plain tracked read. Only that a node
-    // of another factory does not find us then (see Context.RejectReaderOfAnotherContext): we have to
-    // register at it like the overloads with several dependencies do.
+    // of another factory does not find us then (see Context.CheckReader): we have to register at it like
+    // the overloads with several dependencies do.
     private Task<T> ReadSingleDependencyAsync<T>(IStateGetR<T> memo)
     {
         if (IsOfAnotherFactory(memo, memoFactory))

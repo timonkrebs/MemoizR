@@ -49,11 +49,11 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
 
     public Task<(T Value, StampEvidence Evidence)> GetWithEvidence() => ReadWithEvidence();
 
-    internal override Task<(T Value, StampEvidence Evidence)> ReadWithEvidence()
+    internal override async Task<(T Value, StampEvidence Evidence)> ReadWithEvidence()
     {
         ActorFlowGuards.RejectLockNodeReadInsideActorComputation();
-        Context.RejectReaderOfAnotherContext();
-        return Context.EvaluateUnderLockAsync(mutex, async () =>
+        Context.CheckReader();
+        return await Context.EvaluateUnderLockAsync(mutex, async () =>
         {
             // The capturing computation this read belongs to, resolved BEFORE Update installs
             // the race as CurrentReaction: a race is uncached and registers no dependency edge,
@@ -95,8 +95,9 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
     }
 
     /** run the computation fn, updating the cached value */
-    private async Task<(T Value, StampEvidence Evidence)> Update()
+    private async Task<(T Value, StampEvidence Evidence)> Update(bool isObserverAsking = false)
     {
+        var oldValue = Value;
         if (State == CacheState.Evaluating) throw new InvalidOperationException("Cyclic behavior detected");
         stateCell.BeginPull();
         if (lastRunFailed)
@@ -159,26 +160,25 @@ public sealed class ConcurrentRace<T, I> : MemoHandlR<T>, IMemoizR, IStampedGetR
             frame.Restore();
         }
 
+        // The run is over, so what a user Equals reads is no source of whatever is being computed around the
+        // observer.
+        if (isObserverAsking && !Equals(oldValue, Value))
+        {
+            MarkObserversDirty();
+        }
+
         // The node mutex is still held: nothing can republish between the update above and this
         // box read, so the pair is the one this update produced.
         return ValueAndEvidence;
     }
 
-    // Same scaffold as Get; the recomputed value is awaited for effect and discarded. A different
-    // result marks the observers dirty only here, where one of them checks whether its sources
-    // changed. A Get must not: every read can bring a different result, so the memos over a race
-    // would outdate each other in turn, and one that reads two of them would never be cached.
+    // Same scaffold as Get; the recomputed value is awaited for effect and discarded. Only here, where an
+    // observer checks whether its sources changed, does a different result mark the observers dirty. A Get
+    // must not: every read can bring a different result, so the memos over a race would outdate each other
+    // in turn, and one that reads two of them would never be cached.
     Task IMemoizR.UpdateIfNecessary()
     {
-        return Context.UpdateUnderLockAsync(mutex, async () =>
-        {
-            var oldValue = Value;
-            await Update();
-            if (!Equals(oldValue, Value))
-            {
-                MarkObserversDirty();
-            }
-        });
+        return Context.UpdateUnderLockAsync(mutex, () => Update(isObserverAsking: true));
     }
 
     void IMemoizR.Stale(CacheState state, Cascade cascade)
