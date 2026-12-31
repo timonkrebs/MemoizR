@@ -40,7 +40,7 @@ internal readonly struct CaptureFrame
         scope.CurrentReaction = node;
         scope.CurrentGets = [];
         scope.CurrentGetsIndex = 0;
-        reader = new(context, node is SignalHandlR { CanBeObserved: true }, LockEngineFlow.Reader.Value?.UntrackedScope);
+        reader = new(context, node is SignalHandlR { CanBeObserved: true });
         LockEngineFlow.Reader.Value = reader;
         if (branchAware)
         {

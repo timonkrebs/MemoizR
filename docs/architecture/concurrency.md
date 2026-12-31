@@ -131,20 +131,24 @@ Flow identity is carried by `AsyncLocal<double>` keys:
   shared by an enclosing evaluation whose scope must survive nested calls (e.g. `Resume()` inside
   a memo's fn).
 - `Context.ForceNewScope()` unconditionally mints a fresh scope — used by structured-concurrency
-  children that must *not* share their parent's dependency capture (§10), and by `Untrack`, so that
-  whatever the computation reads meanwhile stays tracked. (It takes the `ContextLock` of the computation
-  along: a `Set` in it still throws if the signal belongs to the same context, see §8.)
+  children that must *not* share their parent's dependency capture (§10).
 - `Context.ForgetScope()` leaves the flow without one — used by the body of an action, which is no part
   of the evaluation that has started it and can read in parallel.
+- `Untrack` leaves the flow of its body without one, too (`Context.LeaveScope`): whatever that reads gets
+  a scope of its own, as at the top level, and what the computation reads meanwhile stays tracked. But
+  the body is still inside the computation. Until that is over, a scope that a read or a write creates in
+  there gets its `ContextLock`, so a `Set` throws if the signal belongs to the same context (§8). A flow
+  remembers only the lock of the scope that it has left last, though. So if the body reads a memo of
+  another context, and that calls `Untrack` itself, a `Set` goes through in there. (`Untrack` changes
+  nothing if a computation of another context calls it: that needs its scope for its own reads.)
 - The `Context.ReactionScope` getter is **lock-free**: it resolves the current flow's scope from
   a `ConcurrentDictionary` of weak references (resurrecting a collected scope atomically via a
   `GetOrAdd`/`TryUpdate` loop); a flow with no pinned key gets a throwaway scope per access.
   `Context.Lock` is *not* involved — nothing may assume scope resolution is serialized with
   `CheckDependenciesTheSame`. Because entries are only weakly held, every evaluation keeps its
   scope in a strong local (with `GC.KeepAlive`) for as long as it relies on the scope's — and
-  thus its `ContextLock`'s — identity. Only an `Untrack` can return while its body goes on, so whatever
-  runs in there holds the scope through the reader on its flow (`LockEngineReader.UntrackedScope`). The
-  key of a flow is the same for all contexts, but each one registers its own scope under it.
+  thus its `ContextLock`'s — identity. The key of a flow is the same for all contexts, but each one
+  registers its own scope under it.
 
 Each `ReactionScope` carries the flow's **dependency-capture state** (`CurrentReaction`,
 `CurrentGets`, `CurrentGetsIndex`) and the flow's **`ContextLock`**. The lock being *per-flow* is

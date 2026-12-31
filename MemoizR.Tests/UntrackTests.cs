@@ -112,28 +112,95 @@ public class UntrackTests
     }
 
     [Theory(Timeout = 10000)]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Untrack_DoesNotAllowAWrite(bool isSynchronous)
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Untrack_DoesNotAllowAWrite(bool isSynchronous, bool isRelative)
     {
         var f = new MemoFactory();
-        var s = f.CreateSignal(1);
+        var (s, relative) = (f.CreateSignal(1), f.CreateEagerRelativeSignal(1));
         var m = f.CreateMemoizR(async () => isSynchronous ? f.Untrack(() => Write().Result) : await f.Untrack(Write));
 
         var e = await Record.ExceptionAsync(m.Get);
+
+        Assert.IsType<InvalidOperationException>(e is AggregateException ? e.InnerException : e);
+        Assert.Equal((1, 1), (await s.Get(), await relative.Get()));
+
+        async Task<int> Write()
+        {
+            await (isRelative ? relative.Set(v => v + 1) : s.Set(2));
+            return 0;
+        }
+    }
+
+    // Unlike in a computation, the reads and writes in the body have no lock in common.
+    [Fact(Timeout = 10000)]
+    public async Task Untrack_OutsideOfAComputation_AllowsAWriteNextToARead()
+    {
+        var f = new MemoFactory();
+        var s = f.CreateSignal(1);
+        var gate = new RecomputeGate();
+        gate.Arm();
+        var slow = f.CreateMemoizR(async () =>
+        {
+            await gate.PauseIfArmedAsync();
+            return 10;
+        });
+
+        Assert.Equal(10, await f.Untrack(async () =>
+        {
+            var computing = slow.Get();
+            await gate.ReadDone;
+            await s.Set(2);
+            gate.Proceed();
+            return await computing;
+        }));
+        Assert.Equal(2, await s.Get());
+    }
+
+    // The write has a scope, but it is still in the body.
+    [Fact(Timeout = 10000)]
+    public async Task Untrack_AllowsAReadOfAnotherFactory_InTheFunctionOfARelativeSet()
+    {
+        var f = new MemoFactory();
+        var other = new MemoFactory();
+        var (s, relative) = (other.CreateSignal(1), other.CreateEagerRelativeSignal(1));
+        var m = f.CreateMemoizR(() => f.Untrack(async () =>
+        {
+            await relative.Set(v => v + s.Get().Result);
+            return await relative.Get();
+        }));
+
+        Assert.Equal(2, await m.Get());
+    }
+
+    // That is a part of the outer computation, even after an Untrack of its own.
+    [Theory(Timeout = 10000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Untrack_DoesNotAllowAWrite_OfAComputationOfAnotherFactory(bool isReduction)
+    {
+        var f = new MemoFactory();
+        var other = new MemoFactory();
+        var s = f.CreateSignal(1);
+        Func<Task<int>> foreign = isReduction ? other.CreateConcurrentMapReduce(_ => Write()).Get : other.CreateMemoizR(Write).Get;
+
+        var e = await Record.ExceptionAsync(f.CreateMemoizR(() => f.Untrack(foreign)).Get);
 
         Assert.IsType<InvalidOperationException>(e is AggregateException ? e.InnerException : e);
         Assert.Equal(1, await s.Get());
 
         async Task<int> Write()
         {
+            other.Untrack(() => 0);
             await s.Set(2);
             return 0;
         }
     }
 
-    // Whatever goes on after Untrack has returned still belongs to the computation. The registry holds the
-    // scope only weakly, and with a new one a write would no longer find out.
+    // Whatever goes on after Untrack has returned still belongs to the computation, for as long as that is
+    // running. A memo that has started it is gone by then, and so is the scope of that.
     [Theory(Timeout = 10000)]
     [InlineData(false)]
     [InlineData(true)]
@@ -174,14 +241,139 @@ public class UntrackTests
         }
     }
 
-    // Nothing tracks what the body of the outer one reads, so the inner one looks superfluous. But a memo
-    // that the body is computing meanwhile would take what that reads for a source of its own: here a cycle.
+    // Something else that the computation has started used to be in the way: that was still computing, and
+    // held its lock.
+    [Fact(Timeout = 10000)]
+    public async Task Untrack_AllowsAWrite_OfWhatGoesOnAfterTheComputation()
+    {
+        var f = new MemoFactory();
+        var s = f.CreateSignal(1);
+        var gate = new RecomputeGate();
+        gate.Arm();
+        var slow = f.CreateMemoizR(async () =>
+        {
+            await gate.PauseIfArmedAsync();
+            return 10;
+        });
+        var isOver = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var (computing, writing) = (Task.FromResult(0), Task.CompletedTask);
+        var m = f.CreateMemoizR(async () =>
+        {
+            computing = f.Untrack(slow.Get);
+            await gate.ReadDone;
+            writing = f.Untrack(Write);
+            return 0;
+        });
+        await m.Get();
+
+        isOver.SetResult();
+        await writing;
+        Assert.Equal(2, await s.Get());
+        gate.Proceed();
+        Assert.Equal(10, await computing);
+
+        async Task Write()
+        {
+            await isOver.Task;
+            await s.Set(2);
+        }
+    }
+
+    // They are no part of the computation, even if its Untrack has started them.
+    [Fact(Timeout = 10000)]
+    public async Task Untrack_AllowsAWrite_OfActionsAndReactions()
+    {
+        var f = new MemoFactory();
+        var other = new MemoFactory();
+        var (fromAction, fromReaction) = (f.CreateSignal(1), f.CreateSignal(1));
+        var trigger = other.CreateSignal(false);
+        var written = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var r = other.BuildReaction().CreateAdvancedReaction(async () =>
+        {
+            if (await trigger.Get())
+            {
+                written.SetResult(await Record.ExceptionAsync(() => fromReaction.Set(2)));
+            }
+        });
+        await TestHelpers.WaitForConvergenceAsync(() => !r.IsPendingSnapshot);
+        var action = f.CreateAction<int>(async (value, _) => await fromAction.Set(value));
+        var m = f.CreateMemoizR(async () =>
+        {
+            await f.Untrack(async () =>
+            {
+                await action.Run(2).Completion;
+                await trigger.Set(true);
+            });
+            Assert.Null(await written.Task);
+            return 0;
+        });
+
+        await m.Get();
+        Assert.Equal((2, 2), (await fromAction.Get(), await fromReaction.Get()));
+        GC.KeepAlive(r);
+    }
+
+    // It can read for as long as it likes. Two memos that had been computed in there at the same time once
+    // left it reading for the one that had begun first. That memo collected all of it, itself included, and
+    // was never cached again.
+    [Fact(Timeout = 10000)]
+    public async Task Untrack_ReadsForNobody_WhenItGoesOnAfterTheComputation()
+    {
+        var f = new MemoFactory();
+        var (s, polled) = (f.CreateSignal(1), f.CreateSignal(10));
+        var (firstGate, secondGate) = (new RecomputeGate(), new RecomputeGate());
+        firstGate.Arm();
+        secondGate.Arm();
+        var runs = 0;
+        var first = f.CreateMemoizR(async () =>
+        {
+            runs++;
+            await firstGate.PauseIfArmedAsync();
+            return await s.Get();
+        });
+        var second = f.CreateMemoizR(async () =>
+        {
+            await secondGate.PauseIfArmedAsync();
+            return await s.Get();
+        });
+        var isOver = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var polling = Task.FromResult(0);
+        var m = f.CreateMemoizR(() => f.Untrack(async () =>
+        {
+            var computingFirst = first.Get();
+            await firstGate.ReadDone;
+            var computingSecond = second.Get();
+            await secondGate.ReadDone;
+            firstGate.Proceed();
+            var sum = await computingFirst;
+            secondGate.Proceed();
+            sum += await computingSecond;
+            polling = Poll();
+            return sum;
+        }));
+        Assert.Equal(2, await m.Get());
+        isOver.SetResult();
+        Assert.Equal(11, await polling);
+
+        await polled.Set(20);
+        Assert.Equal(1, await first.Get());
+        Assert.Equal(1, runs);
+
+        async Task<int> Poll()
+        {
+            await isOver.Task;
+            return await first.Get() + await polled.Get();
+        }
+    }
+
+    // A memo that the body is computing meanwhile must not take what that reads for a source of its own: here
+    // that would be a cycle.
     [Theory(Timeout = 10000)]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public async Task Untrack_InsideOfAnother_HasAScopeOfItsOwn(bool isSynchronous, bool isOfAnotherFactory)
+    public async Task Untrack_InsideOfAnother_ReadsForNobody(bool isSynchronous, bool isOfAnotherFactory)
     {
         var f = new MemoFactory();
         var inner = isOfAnotherFactory ? new MemoFactory() : f;

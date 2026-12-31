@@ -187,7 +187,9 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   `Task.WhenAll` or in the branches of a `ConcurrentRace`, can still get mixed up like that. Then a value
   can stay outdated, and a cycle can make a later `Get` hang.)
 - While an `Untrack` was running, whatever the computation read in parallel was not tracked either. After
-  two that overlapped, the rest of it was not tracked at all. `Untrack` now has a scope of its own.
+  two that overlapped, the rest of it was not tracked at all. And a memo that was being computed meanwhile
+  could take what the body read for a source of its own. The body now reads as if it was outside of the
+  computation. What it leaves behind can also write as soon as the computation is over.
 - With every run of a reaction that depends on nodes of another factory, that factory kept about 100
   bytes per such node for good.
 - Memos that had been dropped stayed among the observers of their sources. If a memo creates others

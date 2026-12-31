@@ -32,6 +32,7 @@ public class Context
 {
     private Lock Lock { get; } = new();
     private static readonly AsyncLocal<double> AsyncLocalScope = new();
+    private static readonly AsyncLocal<UntrackedBody?> Untracked = new();
 
     /** current capture context for identifying sources (other memoizR elements)
     * - active while evaluating a memoizR function body
@@ -56,7 +57,7 @@ public class Context
                 // No scope is pinned to this flow, so the scope could never be looked up again:
                 // registering it would only leak a dictionary entry per access. Hand out a
                 // throwaway.
-                return new();
+                return new(LockForNewScope());
             }
 
             return GetScopeForKey(key);
@@ -75,7 +76,7 @@ public class Context
             return reactionScope;
         }
 
-        ReactionScope fresh = new();
+        ReactionScope fresh = new(LockForNewScope());
         WeakReference<ReactionScope> freshRef = new(fresh);
         while (true)
         {
@@ -431,7 +432,7 @@ public class Context
         {
             return false;
         }
-        MintAndPinScope();
+        MintAndPinScope(LockForNewScope());
         return true;
     }
 
@@ -442,7 +443,7 @@ public class Context
         var key = AsyncLocalScope.Value;
         if (key == 0)
         {
-            return MintAndPinScope();
+            return MintAndPinScope(LockForNewScope());
         }
 
         return GetScopeForKey(key);
@@ -451,14 +452,21 @@ public class Context
     // The one mint-and-pin path: a fresh random key on the AsyncLocal plus a registry entry.
     // Callers MUST keep the returned scope strongly referenced for as long as they rely on its
     // identity (the registry holds it only weakly; see ReactionScope resurrection).
-    private ReactionScope MintAndPinScope(AsyncAsymmetricLock? contextLock = null)
+    private ReactionScope MintAndPinScope(AsyncAsymmetricLock contextLock)
     {
         var key = Random.Shared.NextDouble();
         AsyncLocalScope.Value = key;
-        ReactionScope created = new(contextLock ?? new());
+        ReactionScope created = new(contextLock);
         RegisterScope(key, created);
         return created;
     }
+
+    // For a scope that is only created because the flow has none, or no longer. An Untrack has none, but
+    // until the computation around it is over, it is still inside of that, and a Set has to throw.
+    private AsyncAsymmetricLock LockForNewScope() =>
+        Untracked.Value is { Computation: not { IsOver: true } } body && body.Context == this ? body.ContextLock : new();
+
+    private sealed record UntrackedBody(Context Context, AsyncAsymmetricLock ContextLock, LockEngineReader? Computation);
 
     private void RegisterScope(double key, ReactionScope scope)
     {
@@ -583,25 +591,33 @@ public class Context
     // Pins a FRESH scope onto the current flow, replacing any inherited pin. Returns the scope;
     // the caller must keep it strongly referenced for the duration of its use (the registry holds
     // it only weakly). Whoever passes on the ContextLock of an evaluation stays inside of that: a
-    // Set of this context still throws.
+    // Set of this context still throws. Everybody else leaves it, and an Untrack in it as well.
     internal ReactionScope ForceNewScope(AsyncAsymmetricLock? contextLock = null)
     {
-        return MintAndPinScope(contextLock);
+        if (contextLock == null)
+        {
+            Untracked.Value = null;
+        }
+        return MintAndPinScope(contextLock ?? new());
     }
 
     // For work that is no part of the evaluation that has started it: every read and write in it gets a
     // scope of its own, as at the top level.
-    internal static void ForgetScope() => AsyncLocalScope.Value = 0;
+    internal static void ForgetScope()
+    {
+        AsyncLocalScope.Value = 0;
+        Untracked.Value = null;
+    }
 
     /// <summary>
     /// Whether the current async flow is inside a MemoizR-serialized graph evaluation, i.e. it
     /// holds its flow's evaluation lock (in either mode). A flow with no pinned scope cannot hold
-    /// a stable ContextLock, so it reads as not isolated -- short-circuited here so the common
-    /// "outside evaluation" case does not allocate the throwaway scope the ReactionScope getter
-    /// would otherwise mint. Point-in-time: only meaningful as "I am inside the locked region",
-    /// never as a reason to skip acquiring the lock.
+    /// a stable ContextLock, so it reads as not isolated, unless it is in an Untrack -- short-circuited
+    /// here so the common "outside evaluation" case does not allocate the throwaway scope the
+    /// ReactionScope getter would otherwise mint. Point-in-time: only meaningful as "I am inside the
+    /// locked region", never as a reason to skip acquiring the lock.
     /// </summary>
-    public bool IsEvaluationIsolated => AsyncLocalScope.Value != 0 && ReactionScope.ContextLock.IsHeldByCurrentFlow;
+    public bool IsEvaluationIsolated => (HasFlowScope || Untracked.Value != null) && ReactionScope.ContextLock.IsHeldByCurrentFlow;
 
     // A lock-engine computation is actively CAPTURING dependencies on this flow (a memo
     // recompute or a reaction run; null during Set callbacks and inside Untrack). Read by the
@@ -632,8 +648,8 @@ public class Context
             return fn();
         }
 
-        var (key, reader) = (AsyncLocalScope.Value, LockEngineFlow.Reader.Value);
-        PinUntrackedScope();
+        var (key, untracked) = (AsyncLocalScope.Value, Untracked.Value);
+        LeaveScope();
         try
         {
             return fn();
@@ -641,7 +657,7 @@ public class Context
         finally
         {
             AsyncLocalScope.Value = key;
-            LockEngineFlow.Reader.Value = reader;
+            Untracked.Value = untracked;
         }
     }
 
@@ -649,21 +665,21 @@ public class Context
     {
         if (CanLeaveScope)
         {
-            PinUntrackedScope();
+            LeaveScope();
         }
         return await fn();
     }
 
-    // A scope is pinned for all contexts at once, so the computation of another one would no longer track
-    // its own reads either. The price: in a reaction of another factory that a computation of this one has
-    // resumed, Untrack has no effect.
+    // A flow has one scope key for all contexts, so a computation of another one would no longer track its
+    // own reads either. It does not track ours anyway (RejectReaderOfAnotherContext).
     private bool CanLeaveScope => HasFlowScope && ReaderOfAnotherContext == null;
 
-    // A scope of its own, like the child of a reduction: whatever the computation reads meanwhile stays
-    // tracked. The body is no part of that computation, so its reader is over from the start.
-    private void PinUntrackedScope()
+    // The body reads for nobody, so it has no scope, like the body of an action: whatever it reads gets one
+    // of its own, and what the computation reads meanwhile stays tracked.
+    private void LeaveScope()
     {
-        LockEngineFlow.Reader.Value = new(this, false, ForceNewScope(ReactionScope.ContextLock)) { IsOver = true };
+        Untracked.Value = new(this, ReactionScope.ContextLock, LockEngineFlow.Reader.Value);
+        AsyncLocalScope.Value = 0;
     }
 }
 

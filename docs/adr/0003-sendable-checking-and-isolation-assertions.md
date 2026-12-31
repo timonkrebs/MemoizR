@@ -124,7 +124,9 @@ The `AsyncAsymmetricLock` already converts impossible same-flow waits into excep
   **`MemoFactory.AssertEvaluationIsolated()`** passthrough — the public
   `preconditionIsolated()` analog: throws when the current flow is not inside a
   MemoizR-serialized graph evaluation. A flow with no pinned scope resolves a throwaway scope
-  whose lock was never acquired, so it correctly reads as not isolated. Because
+  whose lock was never acquired, so it correctly reads as not isolated. (The body of an `Untrack` has
+  no pinned scope either, but while the computation around it is running, its throwaway scopes share the
+  lock of that, so it reads as isolated.) Because
   `EagerRelativeSignal.Set` runs *user code* under its exclusive lock, that Set pins the scope
   it locks — so its callback resolves the very scope whose lock is held and correctly reads as
   isolated (plain `Signal.Set` runs no user code and keeps the cheaper unpinned path).

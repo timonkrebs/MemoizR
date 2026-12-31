@@ -137,4 +137,35 @@ public class IsolationAssertionTests
         Assert.Equal(1, await m.Get());
         Assert.True(isolatedDuringCompute);
     }
+
+    [Fact(Timeout = 10000)]
+    public async Task AssertEvaluationIsolated_Passes_InsideAnUntrack_UntilTheComputationIsOver()
+    {
+        var f = new MemoFactory();
+        var isOver = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var leftBehind = Task.FromResult(false);
+        var m = f.CreateMemoizR(async () =>
+        {
+            leftBehind = f.Untrack(async () =>
+            {
+                await isOver.Task;
+                return f.Context.IsEvaluationIsolated;
+            });
+            f.Untrack(() =>
+            {
+                f.AssertEvaluationIsolated();
+                return 0;
+            });
+            return await f.Untrack(async () =>
+            {
+                await Task.Yield();
+                f.AssertEvaluationIsolated();
+                return 1;
+            });
+        });
+
+        Assert.Equal(1, await m.Get());
+        isOver.SetResult();
+        Assert.False(await leftBehind);
+    }
 }
