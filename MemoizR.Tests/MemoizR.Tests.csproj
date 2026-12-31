@@ -4,6 +4,8 @@
     <TargetFramework>net10.0</TargetFramework>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
+    <!-- Optimized code lets go of a local after its last use, and a reaction that nobody holds is collected. -->
+    <Optimize>false</Optimize>
   </PropertyGroup>
 
   <ItemGroup>
