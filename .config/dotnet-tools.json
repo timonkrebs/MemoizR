@@ -3,7 +3,7 @@
   "isRoot": true,
   "tools": {
     "betterernet.cli": {
-      "version": "0.6.1-alpha",
+      "version": "0.6.2-alpha",
       "commands": [
         "betterernet"
       ],
