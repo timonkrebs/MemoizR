@@ -28,7 +28,9 @@
   -->
 
   <PropertyGroup>
-    <!-- BettererNet sets BettererReports for its own build. -->
+    <!-- BettererNet sets BettererReports for its own build. That build gets its own folder, because
+         otherwise each switch between it and a normal build compiles everything again. -->
+    <ArtifactsPath Condition="'$(BettererReports)' != ''">$(MSBuildThisFileDirectory)obj/betterer</ArtifactsPath>
     <MeasureCognitiveComplexity Condition="'$(MeasureCognitiveComplexity)' == '' and '$(BettererReports)' != ''">true</MeasureCognitiveComplexity>
     <MeasureCognitiveComplexity Condition="'$(MeasureCognitiveComplexity)' == ''">false</MeasureCognitiveComplexity>
   </PropertyGroup>
