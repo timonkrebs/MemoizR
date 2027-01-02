@@ -8,6 +8,13 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" />
+    <!-- Used by an example in NUGET_REACTIVE_README.md. -->
+    <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" />
+  </ItemGroup>
+
+  <!-- DocumentationTests compiles the examples in these files. -->
+  <ItemGroup>
+    <None Include="..\README.md;..\docs\NUGET_*.md;..\docs\diagnostics.md" LinkBase="documentation" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>
@@ -16,6 +23,7 @@
          matching is validated against the actual API, not hand-written stubs. -->
     <ProjectReference Include="..\MemoizR\MemoizR.csproj" />
     <ProjectReference Include="..\MemoizR.Reactive\MemoizR.Reactive.csproj" />
+    <ProjectReference Include="..\MemoizR.Blazor\MemoizR.Blazor.csproj" />
     <ProjectReference Include="..\MemoizR.StructuredConcurrency\MemoizR.StructuredConcurrency.csproj" />
   </ItemGroup>
 

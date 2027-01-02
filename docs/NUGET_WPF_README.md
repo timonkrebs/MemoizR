@@ -4,7 +4,7 @@ WPF wiring for MemoizR.Reactive: signals, memos and every reaction's dependency 
 on the thread pool, and only the reaction's action is marshalled to the WPF UI thread — so the
 UI thread only ever handles the state that is actually relevant for the UI.
 
-```csharp
+```csharp uncompiled
 var f = new MemoFactory().AddWpfDispatcher(); // uses Application.Current.Dispatcher
 
 var v1 = f.CreateSignal(1);
@@ -19,6 +19,6 @@ await v1.Set(5); // safe from any thread
 
 For multi-dispatcher setups a specific dispatcher can be supplied:
 
-```csharp
+```csharp uncompiled
 var f = new MemoFactory().AddWpfDispatcher(window.Dispatcher);
 ```

@@ -10,7 +10,7 @@ internal static class DiagnosticDescriptors
     private const string Category = "Concurrency";
 
     private const string HelpUri =
-        "https://github.com/timonkrebs/MemoizR/blob/main/docs/adr/0004-compile-time-data-race-diagnostics.md";
+        "https://github.com/timonkrebs/MemoizR/blob/main/docs/diagnostics.md";
 
     public static readonly DiagnosticDescriptor NonSendableValueType = new(
         id: "MZR001",
@@ -23,7 +23,7 @@ internal static class DiagnosticDescriptors
         description: "MemoizR publishes a node's value reference tear-free across concurrent flows, but only " +
                      "an immutable or internally synchronized type makes the object behind the reference safe " +
                      "to share. This is the build-time mirror of MemoFactoryOptions.StrictSendableChecks.",
-        helpLinkUri: HelpUri);
+        helpLinkUri: HelpUri + "#mzr001");
 
     public static readonly DiagnosticDescriptor CapturedMutation = new(
         id: "MZR002",
@@ -38,7 +38,7 @@ internal static class DiagnosticDescriptors
                      "the code that created it and with other computations. Writing a captured local, a field " +
                      "of the enclosing object, or a static field from inside one is unsynchronized shared " +
                      "mutation — the very thing the reactive graph exists to replace (the SE-0412 analog).",
-        helpLinkUri: HelpUri);
+        helpLinkUri: HelpUri + "#mzr002");
 
     public static readonly DiagnosticDescriptor SetInsideComputation = new(
         id: "MZR003",
@@ -53,5 +53,5 @@ internal static class DiagnosticDescriptors
         description: "The evaluation lock deliberately converts this impossible same-flow wait into an " +
                      "exception (a write inside a read of the same graph is a feedback loop). This rule turns " +
                      "that runtime exception into a build-time diagnostic.",
-        helpLinkUri: HelpUri);
+        helpLinkUri: HelpUri + "#mzr003");
 }

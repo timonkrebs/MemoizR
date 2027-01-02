@@ -22,20 +22,30 @@ internal static class AnalyzerTestHarness
         return [.. paths.Distinct().Select(p => (MetadataReference)MetadataReference.CreateFromFile(p))];
     }
 
-    public static async Task<ImmutableArray<Diagnostic>> AnalyzeAsync(string source, DiagnosticAnalyzer analyzer)
+    public static Task<ImmutableArray<Diagnostic>> AnalyzeAsync(string source, DiagnosticAnalyzer analyzer)
     {
-        var tree = CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(LanguageVersion.Latest));
+        return AnalyzeAsync([source], [analyzer]);
+    }
+
+    public static async Task<ImmutableArray<Diagnostic>> AnalyzeAsync(string[] sources, ImmutableArray<DiagnosticAnalyzer> analyzers)
+    {
+        return await Compile(sources)
+            .WithAnalyzers(analyzers)
+            .GetAnalyzerDiagnosticsAsync(CancellationToken.None);
+    }
+
+    public static CSharpCompilation Compile(params string[] sources)
+    {
+        var options = new CSharpParseOptions(LanguageVersion.Latest);
         var compilation = CSharpCompilation.Create(
             "AnalyzerTestSnippet",
-            [tree],
+            sources.Select(source => CSharpSyntaxTree.ParseText(source, options)),
             References.Value,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
 
         var compileErrors = compilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error).ToList();
         Assert.True(compileErrors.Count == 0, $"snippet does not compile: {string.Join("; ", compileErrors)}");
 
-        return await compilation
-            .WithAnalyzers([analyzer])
-            .GetAnalyzerDiagnosticsAsync(CancellationToken.None);
+        return compilation;
     }
 }

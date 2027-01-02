@@ -78,7 +78,8 @@ await m3.Get(); // No operation, result is still 6 (because the last time the gr
 MemoizR can handle dynamic changes in the dependency graph:
 
 ```cs
-var m3 = f.CreateMemoizR(async() => await v1.Get() ? await m1.Get() : await m2.Get());
+var useFirst = f.CreateSignal(true);
+var m4 = f.CreateMemoizR(async() => await useFirst.Get() ? await m1.Get() : await m2.Get());
 ```
 
 ### Declarative Structured Concurrency
@@ -125,7 +126,7 @@ var f = new MemoFactory();
 var v1 = f.CreateSignal(1);
 var m1 = f.CreateMemoizR(async() => await v1.Get());
 var m2 = f.CreateMemoizR(async() => await v1.Get() * 2);
-var r1 = f.CreateReaction(m1, m2, (val1, val2) => val1 + val2);
+var r1 = f.CreateReaction(m1, m2, (val1, val2) => Console.WriteLine(val1 + val2));
 ```
 
 ### Transitions, pending indicators, and optimistic state
@@ -202,12 +203,13 @@ runtime analog of Swift's `Sendable` checking — validates this at node creatio
 ```cs
 var f = new MemoFactory("strict", MemoFactoryOptions.StrictSendableChecks);
 
-record Person(string Name, int Age);          // init-only members => Sendable
 var p = f.CreateSignal(new Person("Ada", 36)); // ok
 var xs = f.CreateSignal(ImmutableArray.Create(1, 2, 3)); // ok
 
 f.CreateSignal(new List<int>()); // throws: List<int> is not Sendable
                                  // (writable instance field '_items')
+
+record Person(string Name, int Age);          // init-only members => Sendable
 ```
 
 Types the structural check cannot prove (internally synchronized ones) can opt in with
@@ -219,7 +221,8 @@ f.AssertEvaluationIsolated(); // throws outside a Get/Set/recompute/reaction upd
 ```
 
 The same discipline is checked at **build time** by analyzers bundled in the NuGet package
-(severity configurable per rule via `.editorconfig`):
+(severity configurable per rule via `.editorconfig`). [docs/diagnostics.md](docs/diagnostics.md)
+shows how to fix each of them:
 
 | Rule | Flags |
 |------|-------|
@@ -297,7 +300,7 @@ tests covering the whole lifecycle.
 With the `MemoizR.Wpf` package the whole dependency graph keeps evaluating on the thread pool;
 only each reaction's action is dispatched to the WPF UI thread:
 
-```cs
+```cs uncompiled
 var f = new MemoFactory().AddWpfDispatcher(); // uses Application.Current.Dispatcher
 
 var v1 = f.CreateSignal(1);

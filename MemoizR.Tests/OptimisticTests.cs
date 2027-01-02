@@ -390,4 +390,44 @@ public class OptimisticTests
         // committed view reflects it: the confirmed item, no pending duplicate.
         Assert.Equal(new[] { "existing", "ship it" }, Volatile.Read(ref observed));
     }
+
+    // The pattern that docs/diagnostics.md recommends for a write from a reaction.
+    [Fact(Timeout = 10000)]
+    public async Task ActionAwaitedByAReaction_WritesTheLatestValueLast()
+    {
+        var f = new MemoFactory();
+        var source = f.CreateSignal(1);
+        var copy = f.CreateSignal(0);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var copied = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var setCopy = f.CreateAction<int>(async (value, _) =>
+        {
+            if (value == 1)
+            {
+                entered.TrySetResult();
+                await release.Task;
+            }
+
+            await copy.Set(value);
+            if (value == 2)
+            {
+                copied.TrySetResult();
+            }
+        });
+        var r = f.BuildReaction().CreateAdvancedReaction(async () =>
+        {
+            var value = await source.Get();
+            await setCopy.Run(value).Completion;
+        });
+
+        await entered.Task;
+        var set = source.Set(2);
+        release.SetResult();
+        await set;
+        await copied.Task;
+
+        Assert.Equal(2, await copy.Get());
+        GC.KeepAlive(r);
+    }
 }
